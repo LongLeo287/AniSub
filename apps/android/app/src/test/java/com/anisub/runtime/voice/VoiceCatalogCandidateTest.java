@@ -7,6 +7,8 @@ import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import static org.junit.Assert.*;
 
 /** The debug benchmark candidate must remain a real, validated Piper pack descriptor. */
@@ -36,6 +38,23 @@ public class VoiceCatalogCandidateTest {
         assertEquals(1, pack.voices.size());
         assertEquals(0, pack.voices.get(0).speakerId);
         assertTrue(pack.totalBytes < 64L * 1024 * 1024);
+    }
+
+    @Test public void vaisRemainsLegacyDefaultWhenRemoteCatalogReordersPacks() throws Exception {
+        String json = new String(Files.readAllBytes(Paths.get("src/main/assets/voice-catalog.json")), StandardCharsets.UTF_8);
+        VoiceCatalog bundled = VoiceCatalog.parse(json);
+        JSONObject root = new JSONObject(json).put("catalogVersion", 8);
+        JSONArray packs = root.getJSONArray("packs");
+        JSONArray reordered = new JSONArray()
+                .put(packs.getJSONObject(2))
+                .put(packs.getJSONObject(0))
+                .put(packs.getJSONObject(1))
+                .put(packs.getJSONObject(3));
+        root.put("packs", reordered);
+
+        VoiceCatalog updated = VoiceCatalog.update(root.toString(), bundled, bundled);
+        assertEquals("vi-vais1000-medium", updated.defaultPack().id);
+        assertEquals("vi-vais1000-medium", updated.forLanguage("vi").id);
     }
 
     private static void assertVoice(VoiceCatalog.Pack pack, String id, int speakerId,

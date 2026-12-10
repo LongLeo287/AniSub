@@ -2253,3 +2253,13 @@ shared subtitle pipeline. TDD RED/GREEN, full Android JVM tests (499),
 `lintDebug`, and independent review pass. See [Phase 216 evidence]
 (evidence/phase216-coherent-capture-context.md) and [Phase 216 task]
 (tasks/ANISUB-PHASE216-2026-12-10.md).
+2026-12-10 Phase 217: stabilized the legacy Vietnamese voice selection against
+remote catalog reordering. Production lookup now resolves explicit
+`vi-vais1000-medium` for both the default pack and Vietnamese language lookup;
+minimal synthetic catalogs retain a bounded compatibility fallback. TDD
+RED/GREEN, full Android JVM tests (500), `lintDebug`, and independent review
+pass. Voice pronunciation quality, regional coverage, TVB-era voice style,
+real AniBox timing, physical-device acoustics, and signed-release gates remain
+NOT VERIFIED. See [Phase 217 evidence]
+(evidence/phase217-stable-legacy-voice-default.md) and [Phase 217 task]
+(tasks/ANISUB-PHASE217-2026-12-10.md).

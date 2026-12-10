@@ -139,8 +139,17 @@ public final class VoiceCatalog {
     }
 
     public Pack find(String id) { for (Pack p : packs) if (p.id.equals(id)) return p; return null; }
-    /** The legacy (minor 1) pack: the first one, Vietnamese. */
-    public Pack defaultPack() { return forLanguage("vi"); }
+    /**
+     * The legacy (minor 1) pack: explicit VAIS identity, independent of catalog ordering.
+     * Minimal synthetic catalogs used by isolated callers may contain only one Vietnamese
+     * pack; retain the historical first-match behavior for those catalogs only.
+     */
+    public Pack defaultPack() {
+        Pack vais = find("vi-vais1000-medium");
+        if (vais != null) return vais;
+        for (Pack p : packs) if ("vi".equals(p.language)) return p;
+        return null;
+    }
     public Pack forVoice(String id) { for (Pack p : packs) if (p.voice(id) != null && id != null) return p; return null; }
     public List<Voice> voices() { List<Voice> out = new ArrayList<>(); for (Pack p : packs) out.addAll(p.voices); return Collections.unmodifiableList(out); }
 
@@ -173,8 +182,12 @@ public final class VoiceCatalog {
         Object v = o.get(key); if (!(v instanceof Integer) && !(v instanceof Long)) throw new JSONException("integer required");
         long n = ((Number)v).longValue(); if (n < lo || n > hi) throw new JSONException("integer bounds"); return n;
     }
-    /** The first pack speaking {@code language} ("vi" / "en"), or null. */
-    public Pack forLanguage(String language) { for (Pack p : packs) if (p.language.equals(language)) return p; return null; }
+    /** The stable legacy pack for Vietnamese, otherwise the first pack for the language. */
+    public Pack forLanguage(String language) {
+        if ("vi".equals(language)) return defaultPack();
+        for (Pack p : packs) if (p.language.equals(language)) return p;
+        return null;
+    }
 
     static String https(String url, boolean allowlisted) throws JSONException {
         try {
