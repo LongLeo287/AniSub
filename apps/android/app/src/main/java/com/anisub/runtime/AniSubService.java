@@ -443,7 +443,13 @@ public final class AniSubService extends Service {
                             && Objects.equals(syncHoldCueId, active.id);
                     if (active != null && !heldStartAlreadyAudible) pausePending(pos, true);
                 }
-                else if ("CUES".equals(type)) pausePending(pos, false);
+                else if ("CUES".equals(type)) {
+                    if (shouldRestartInputEpochForCues(newSession, rev != revision)) {
+                        restartInputEpoch(pos);
+                    } else {
+                        pausePending(pos, false);
+                    }
+                }
                 else if (shouldRetainPendingOnControl(type)) {
                     pausePending(pos, false);
                     revisionControlHandled = true;
@@ -604,6 +610,23 @@ public final class AniSubService extends Service {
         detectRequested = false; detectText.setLength(0); detectCues = 0; detectGeneration++;
         handler.removeCallbacks(detectTimeout);
         if (translating && openDownload != null && !openDownload.isEmpty()) waitForModels(openDownload);
+    }
+
+    private void restartInputEpoch(long positionMs) {
+        cancel();
+        timeline.clear();
+        timelineCallbackIds.clear();
+        intake.restart(positionMs);
+        if (scheduler != null) {
+            if (translating) scheduler.reset(openSource, voiceLang);
+            else scheduler.clear();
+        }
+        detecting = translating && LanguageTags.UND.equals(openSource);
+        detectRequested = false;
+        detectText.setLength(0);
+        detectCues = 0;
+        detectGeneration++;
+        handler.removeCallbacks(detectTimeout);
     }
 
     private void rebasePending() {
@@ -1018,6 +1041,9 @@ public final class AniSubService extends Service {
     /** Seek and content changes open a new cue epoch; pause retires pending work without replay. */
     static boolean shouldRestartCueEpochOnControl(String type) {
         return "SEEK".equals(type) || "EPISODE_CHANGE".equals(type) || "SOURCE_CHANGE".equals(type);
+    }
+    static boolean shouldRestartInputEpochForCues(boolean newSession, boolean revisionChanged) {
+        return !newSession && revisionChanged;
     }
     /** A speed anchor changes the revision but must not discard cues already admitted to the queue. */
     static boolean shouldRetainPendingOnControl(String type) {

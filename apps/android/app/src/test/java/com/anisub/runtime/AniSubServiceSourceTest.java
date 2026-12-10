@@ -124,4 +124,11 @@ public class AniSubServiceSourceTest {
         assertTrue(source.contains("job.callbackId = timelineCallbackIds.get(e.id)"));
         assertTrue(source.contains("timelineCallbackIds.clear()"));
     }
+
+    @Test public void revisionChangingCueSnapshotRestartsTheInputEpochBeforeAdmission() throws Exception {
+        String source = source();
+        assertTrue(source.contains("shouldRestartInputEpochForCues(newSession, rev != revision)"));
+        assertTrue(source.contains("restartInputEpoch(pos)"));
+        assertTrue(source.contains("private void restartInputEpoch(long positionMs)"));
+    }
 }

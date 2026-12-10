@@ -61,6 +61,12 @@ public class CueIntakeTest {
         assertEquals(CueIntake.Route.QUEUE, intake.route("1", 1000, 0, false));
     }
 
+    @Test public void revisionChangingCueSnapshotStartsAFreshInputEpoch() {
+        assertTrue(AniSubService.shouldRestartInputEpochForCues(false, true));
+        assertFalse(AniSubService.shouldRestartInputEpochForCues(false, false));
+        assertFalse(AniSubService.shouldRestartInputEpochForCues(true, true));
+    }
+
     @Test public void fullQueueStillReportsMissedCues() {
         timeline.add("m", "missed", "", 1000, 2000);
         List<CueTimeline.Entry> due = new ArrayList<>(), expired = new ArrayList<>();

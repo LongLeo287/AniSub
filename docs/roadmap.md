@@ -2229,3 +2229,12 @@ callback ID while using the shared internal identity. TDD RED/GREEN, full
 Android JVM tests (493), `lintDebug`, and independent review pass. See
 [Phase 213 evidence](evidence/phase213-cross-source-dedupe.md) and
 [Phase 213 task](tasks/ANISUB-PHASE213-2026-12-10.md).
+2026-12-10 Phase 214: made a revision-changing full `CUES` snapshot start a
+fresh input epoch. Previous active/queued speech, timeline entries, aliased
+callbacks, translations and language-detection state are retired before the
+new snapshot; reused cue IDs can therefore carry new text without replaying the
+old revision. Same-revision snapshots and PAUSE/PLAY retention remain intact.
+TDD RED/GREEN, full Android JVM tests (495), `lintDebug`, and independent review
+pass. See [Phase 214 evidence]
+(evidence/phase214-revision-snapshot-epoch.md) and [Phase 214 task]
+(tasks/ANISUB-PHASE214-2026-12-10.md).
