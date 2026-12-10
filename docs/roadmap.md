@@ -2160,3 +2160,11 @@ and independent review pass. This is an error-boundary gate, not acoustic or
 real AniBox timing evidence. See [Phase 204 evidence]
 (evidence/phase204-speaker-model-mismatch.md) and [Phase 204 task]
 (tasks/ANISUB-PHASE204-2026-12-10.md).
+2026-12-10 Phase 205: ran the current debug APK on the API 34 x86 TV emulator.
+The UI listed only approved Cake sid0/sid2; the pack downloaded and verified;
+real sherpa-onnx smoke produced non-empty 22,050 Hz PCM for both speakers; and
+preview selection resolved to `cake-ngoc-lan` and `cake-quang-huy`. This is
+emulator functional evidence only: acoustic quality, P650, real AniBox timing,
+physical device, and signed release remain NOT VERIFIED. See [Phase 205
+evidence](evidence/phase205-cake-voice-emulator.md) and [Phase 205 task]
+(tasks/ANISUB-PHASE205-2026-12-10.md).
