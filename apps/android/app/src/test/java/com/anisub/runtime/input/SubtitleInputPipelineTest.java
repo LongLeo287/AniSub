@@ -129,6 +129,50 @@ public class SubtitleInputPipelineTest {
                         "same line", .8f).decision);
     }
 
+    @Test public void confirmedBlankReleasesOldHardsubKeyWithinTheSameBucket() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_000L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 20_100L, 1920, 1080, 500_000, roi, true, true));
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 20_200L, 1920, 1080, 500_000, roi, true, true));
+
+        assertEquals(SubtitleInputPipeline.Decision.STALE,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_050L, 1920, 1080, 500_000, roi, true, true),
+                        "older line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_300L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+    }
+
+    @Test public void confirmedBlankNeverRemovesASoftsubOwnedKey() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_000L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.softSub("session", 8L, "soft-1", "same line", 20_000L, 21_000L).decision);
+
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 20_100L, 1920, 1080, 500_000, roi, true, true));
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 20_200L, 1920, 1080, 500_000, roi, true, true));
+
+        assertEquals(SubtitleInputPipeline.Decision.DUPLICATE,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_300L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+    }
+
     @Test public void hardSubAllowsTheSameLineAgainAfterADifferentLineWasObserved() {
         SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
         SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);

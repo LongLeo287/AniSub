@@ -128,6 +128,7 @@ public final class SubtitleInputPipeline {
     private long lastSoftAt = -1L;
     private String lastHardText;
     private long lastHardAt = -1L;
+    private long lastHardObservedAt = -1L;
     private long lastHardAbsentAt = -1L;
     private int hardEmptyFrames;
 
@@ -184,9 +185,10 @@ public final class SubtitleInputPipeline {
         // media position has been admitted, an older/equal callback is stale;
         // accepting it could narrate a subtitle that is already gone. The
         // identical-text duplicate check above must win for repeated callbacks
-        // of the same frame.
+        // of the same frame, including after a visible-run reset.
         if (sample.sessionId.equals(activeSession) && sample.generation == activeGeneration
-                && lastHardAt >= 0L && sample.mediaPositionMs <= lastHardAt) {
+                && lastHardObservedAt >= 0L && sample.mediaPositionMs <= lastHardObservedAt
+                && !normalized.equals(lastHardText)) {
             return Outcome.rejected(Decision.STALE);
         }
         String key = key(Origin.HARDSUB, sample.sessionId, sample.generation, normalized,
@@ -195,6 +197,7 @@ public final class SubtitleInputPipeline {
         seen.put(key, Origin.HARDSUB);
         lastHardText = normalized;
         lastHardAt = sample.mediaPositionMs;
+        lastHardObservedAt = sample.mediaPositionMs;
         long end = Math.min(MAX_MEDIA_MS, sample.mediaPositionMs + HARDSUB_WINDOW_MS);
         String cueId = "ocr-" + sample.mediaPositionMs;
         return Outcome.accepted(new Cue(Origin.HARDSUB, sample.sessionId, cueId, normalized,
@@ -216,11 +219,21 @@ public final class SubtitleInputPipeline {
                 || sample.mediaPositionMs <= lastHardAt
                 || sample.mediaPositionMs <= lastHardAbsentAt) return;
         lastHardAbsentAt = sample.mediaPositionMs;
+        lastHardObservedAt = sample.mediaPositionMs;
         if (++hardEmptyFrames >= HARDSUB_EMPTY_FRAMES_TO_CLEAR) {
+            releaseLastHardKey();
             lastHardText = null;
             hardEmptyFrames = 0;
             lastHardAbsentAt = -1L;
         }
+    }
+
+    /** Release only the duplicate key owned by the hardsub path. */
+    private void releaseLastHardKey() {
+        if (activeSession == null || lastHardText == null || lastHardAt < 0L) return;
+        String oldKey = key(Origin.HARDSUB, activeSession, activeGeneration,
+                lastHardText, lastHardAt);
+        if (seen.get(oldKey) == Origin.HARDSUB) seen.remove(oldKey);
     }
 
     public synchronized void reset(String sessionId, long generation) {
@@ -230,6 +243,7 @@ public final class SubtitleInputPipeline {
         lastSoftAt = -1L;
         lastHardText = null;
         lastHardAt = -1L;
+        lastHardObservedAt = -1L;
         lastHardAbsentAt = -1L;
         hardEmptyFrames = 0;
         seen.clear();

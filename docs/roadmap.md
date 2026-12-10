@@ -2185,3 +2185,10 @@ review pass. OCR visual accuracy and real-device blank classification remain
 NOT VERIFIED. See [Phase 207 evidence]
 (evidence/phase207-hardsub-repeat-gap.md) and [Phase 207 task]
 (tasks/ANISUB-PHASE207-2026-12-10.md).
+2026-12-10 Phase 208: fixed same-bucket hardsub re-admission after a confirmed
+blank interval. The reset removes only an hardsub-owned key, preserves a
+softsub-owned key, and keeps a high-water mark across blank observations so an
+older OCR callback cannot narrate after reset. TDD RED/GREEN, full Android JVM
+tests (472), `lintDebug`, and independent review pass. See [Phase 208 evidence]
+(evidence/phase208-hardsub-key-release.md) and [Phase 208 task]
+(tasks/ANISUB-PHASE208-2026-12-10.md).
