@@ -60,6 +60,7 @@ public class HardSubtitleCaptureSourceTest {
         String source = ocrSource();
         assertTrue(source.contains("hardsub ocr accepted"));
         assertTrue(source.contains("hardsub ocr empty"));
+        assertTrue(source.contains("pipeline.hardSubAbsent(sample)"));
         assertTrue(source.contains("hardsub ocr failed"));
         assertTrue(source.contains("hardsub ocr pipeline-rejected"));
         assertTrue(source.contains("hardsub frame signal="));

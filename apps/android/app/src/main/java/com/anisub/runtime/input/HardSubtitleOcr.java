@@ -71,6 +71,7 @@ public final class HardSubtitleOcr implements AutoCloseable {
                         Text chineseText = (Text) values.get(1);
                         Recognition best = choose(latinText, chineseText);
                         if (best.text.isEmpty()) {
+                            pipeline.hardSubAbsent(sample);
                             trace("hardsub ocr empty");
                             callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
                             return;

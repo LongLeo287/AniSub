@@ -22,6 +22,7 @@ public final class SubtitleInputPipeline {
     public static final int MAX_FRAME_BYTES = 2 * 1024 * 1024;
     public static final long MAX_MEDIA_MS = 1_000_000_000_000L;
     public static final long HARDSUB_WINDOW_MS = 1_500L;
+    private static final int HARDSUB_EMPTY_FRAMES_TO_CLEAR = 2;
     private static final long DUPLICATE_BUCKET_MS = 500L;
     private static final int MAX_SEEN = 64;
 
@@ -127,6 +128,8 @@ public final class SubtitleInputPipeline {
     private long lastSoftAt = -1L;
     private String lastHardText;
     private long lastHardAt = -1L;
+    private long lastHardAbsentAt = -1L;
+    private int hardEmptyFrames;
 
     public synchronized Outcome softSub(String sessionId, long generation, String cueId,
                                         String text, long startMs, long endMs) {
@@ -162,6 +165,8 @@ public final class SubtitleInputPipeline {
             return Outcome.rejected(Decision.REJECTED);
         Decision generationDecision = admitGeneration(sample.sessionId, sample.generation);
         if (generationDecision != Decision.ACCEPT) return Outcome.rejected(generationDecision);
+        hardEmptyFrames = 0;
+        lastHardAbsentAt = -1L;
         if (sample.sessionId.equals(activeSession) && sample.generation == activeGeneration
                 && normalized.equals(lastSoftText) && sample.mediaPositionMs >= lastSoftAt
                 && sample.mediaPositionMs - lastSoftAt < HARDSUB_WINDOW_MS) {
@@ -196,6 +201,28 @@ public final class SubtitleInputPipeline {
                 sample.generation, sample.mediaPositionMs, end, confidence));
     }
 
+    /**
+     * Records one bounded empty OCR result. Two newer empty frames end the
+     * current visible run; one miss is deliberately insufficient to re-admit a
+     * repeated line. OCR failures do not call this method.
+     */
+    public synchronized void hardSubAbsent(FrameSample sample) {
+        if (!validSample(sample)) return;
+        Decision generationDecision = admitGeneration(sample.sessionId, sample.generation);
+        if (generationDecision != Decision.ACCEPT
+                || !sample.sessionId.equals(activeSession)
+                || sample.generation != activeGeneration
+                || lastHardText == null || lastHardAt < 0L
+                || sample.mediaPositionMs <= lastHardAt
+                || sample.mediaPositionMs <= lastHardAbsentAt) return;
+        lastHardAbsentAt = sample.mediaPositionMs;
+        if (++hardEmptyFrames >= HARDSUB_EMPTY_FRAMES_TO_CLEAR) {
+            lastHardText = null;
+            hardEmptyFrames = 0;
+            lastHardAbsentAt = -1L;
+        }
+    }
+
     public synchronized void reset(String sessionId, long generation) {
         activeSession = sessionId;
         activeGeneration = generation;
@@ -203,6 +230,8 @@ public final class SubtitleInputPipeline {
         lastSoftAt = -1L;
         lastHardText = null;
         lastHardAt = -1L;
+        lastHardAbsentAt = -1L;
+        hardEmptyFrames = 0;
         seen.clear();
     }
 

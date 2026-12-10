@@ -2177,3 +2177,11 @@ independent review pass. OCR accuracy, real AniBox timing, acoustic quality,
 physical-device, and signed-release gates remain NOT VERIFIED. See [Phase 206
 evidence](evidence/phase206-projection-clock-order.md) and [Phase 206 task]
 (tasks/ANISUB-PHASE206-2026-12-10.md).
+2026-12-10 Phase 207: fixed permanent hardsub suppression for a line that
+reappears after a confirmed blank interval. Two distinct newer empty OCR frames
+end the visible run; one, stale, duplicate-position, or failed recognition does
+not. TDD RED/GREEN, full Android JVM tests (470), `lintDebug`, and independent
+review pass. OCR visual accuracy and real-device blank classification remain
+NOT VERIFIED. See [Phase 207 evidence]
+(evidence/phase207-hardsub-repeat-gap.md) and [Phase 207 task]
+(tasks/ANISUB-PHASE207-2026-12-10.md).
