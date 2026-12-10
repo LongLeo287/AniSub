@@ -123,6 +123,12 @@ public final class SubtitleInputPipeline {
     }
 
     private final LinkedHashMap<String, String> hardCueIds = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Long> releasedHardAt =
+            new LinkedHashMap<String, Long>(MAX_SEEN, .75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > MAX_SEEN;
+                }
+            };
     private final LinkedHashMap<String, Origin> seen = new LinkedHashMap<String, Origin>(MAX_SEEN, .75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Origin> eldest) {
             if (size() > MAX_SEEN) hardCueIds.remove(eldest.getKey());
@@ -148,6 +154,8 @@ public final class SubtitleInputPipeline {
             return Outcome.rejected(Decision.REJECTED);
         Decision generationDecision = admitGeneration(sessionId, generation);
         if (generationDecision != Decision.ACCEPT) return Outcome.rejected(generationDecision);
+        Long releasedAt = releasedHardAt.get(lineKey(sessionId, generation, normalized));
+        if (releasedAt != null && startMs <= releasedAt) return Outcome.rejected(Decision.STALE);
         if (sessionId.equals(activeSession) && generation == activeGeneration
                 && normalized.equals(lastSoftText) && startMs >= lastSoftAt
                 && startMs - lastSoftAt < HARDSUB_WINDOW_MS) {
@@ -231,6 +239,7 @@ public final class SubtitleInputPipeline {
         lastHardAbsentAt = sample.mediaPositionMs;
         lastHardObservedAt = sample.mediaPositionMs;
         if (++hardEmptyFrames >= HARDSUB_EMPTY_FRAMES_TO_CLEAR) {
+            rememberReleasedHardLine();
             releaseLastHardKey();
             lastHardText = null;
             hardEmptyFrames = 0;
@@ -249,6 +258,15 @@ public final class SubtitleInputPipeline {
         }
     }
 
+    private void rememberReleasedHardLine() {
+        if (activeSession == null || lastHardText == null || lastHardObservedAt < 0L) return;
+        String id = lineKey(activeSession, activeGeneration, lastHardText);
+        Long previous = releasedHardAt.get(id);
+        if (previous == null || lastHardObservedAt > previous) {
+            releasedHardAt.put(id, lastHardObservedAt);
+        }
+    }
+
     public synchronized void reset(String sessionId, long generation) {
         activeSession = sessionId;
         activeGeneration = generation;
@@ -261,6 +279,7 @@ public final class SubtitleInputPipeline {
         hardEmptyFrames = 0;
         seen.clear();
         hardCueIds.clear();
+        releasedHardAt.clear();
     }
 
     private Decision admitGeneration(String sessionId, long generation) {
@@ -325,6 +344,10 @@ public final class SubtitleInputPipeline {
         // double-narrate a cue already admitted from direct text.
         return sessionId + "|" + generation + "|" + bucket + "|"
                 + text.toLowerCase(Locale.ROOT);
+    }
+
+    private static String lineKey(String sessionId, long generation, String text) {
+        return sessionId + "|" + generation + "|" + text.toLowerCase(Locale.ROOT);
     }
 
     private static boolean bounded(String value, int max) {

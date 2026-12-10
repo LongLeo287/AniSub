@@ -2238,3 +2238,10 @@ TDD RED/GREEN, full Android JVM tests (495), `lintDebug`, and independent review
 pass. See [Phase 214 evidence]
 (evidence/phase214-revision-snapshot-epoch.md) and [Phase 214 task]
 (tasks/ANISUB-PHASE214-2026-12-10.md).
+2026-12-10 Phase 215: blocked delayed softsub replay after hardsub disappearance.
+Confirmed empty OCR frames now retain bounded per-text high-water marks; a
+softsub at or before the disappearance point is stale, while a later genuine
+occurrence remains admissible. TDD RED/GREEN, full Android JVM tests (496),
+`lintDebug`, and independent review pass. See [Phase 215 evidence]
+(evidence/phase215-stale-softsub-after-hardsub.md) and [Phase 215 task]
+(tasks/ANISUB-PHASE215-2026-12-10.md).

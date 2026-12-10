@@ -267,4 +267,22 @@ public class SubtitleInputPipelineTest {
         assertEquals(SubtitleInputPipeline.Decision.ACCEPT, soft.decision);
         assertEquals("ocr-10000", soft.replacedCueId);
     }
+
+    @Test public void delayedSoftSubAfterConfirmedHardsubBlankIsStaleButLaterOccurrenceIsAccepted() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 500, 1280, 720);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "episode", 3L, 10_000L, 1280, 720, 100, roi, true, true),
+                        "line A", .95f).decision);
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "episode", 3L, 10_100L, 1280, 720, 100, roi, true, true));
+        pipeline.hardSubAbsent(new SubtitleInputPipeline.FrameSample(
+                "episode", 3L, 10_200L, 1280, 720, 100, roi, true, true));
+
+        assertEquals(SubtitleInputPipeline.Decision.STALE,
+                pipeline.softSub("episode", 3L, "late-A", "line A", 10_150L, 11_500L).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.softSub("episode", 3L, "later-A", "line A", 22_000L, 23_000L).decision);
+    }
 }
