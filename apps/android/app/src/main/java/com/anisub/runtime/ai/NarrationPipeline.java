@@ -387,15 +387,26 @@ public final class NarrationPipeline {
                     // Arm the platform output before the first non-blocking write. Some Android
                     // AudioTrack implementations otherwise add startup latency per utterance;
                     // STARTED is still emitted only after write() accepts actual PCM below.
-                    sink.play();
-                    outputArmed = true;
-                    playing = true;
-                }
-                while (offset < chunk.length) {
-                    int n = sink.write(chunk, offset, Math.min(chunk.length - offset, 2048));
-                    if (n < 0) { synchronized (lock) { if (current(u)) { haltOutput(); failures++; finish(u, "PROVIDER_FAILED"); } } return; }
                     synchronized (lock) {
                         if (!current(u)) { haltOutput(); return; }
+                    }
+                    sink.play();
+                    synchronized (lock) {
+                        if (!current(u)) { haltOutput(); return; }
+                        outputArmed = true;
+                        playing = true;
+                    }
+                }
+                while (offset < chunk.length) {
+                    int n;
+                    synchronized (lock) {
+                        if (!current(u)) { haltOutput(); return; }
+                        // PcmSink.write() is non-blocking by contract. Keep the
+                        // current-generation check and the write in one
+                        // critical section so stop() cannot retire u after the
+                        // check but before stale PCM enters the sink.
+                        n = sink.write(chunk, offset, Math.min(chunk.length - offset, 2048));
+                        if (n < 0) { haltOutput(); failures++; finish(u, "PROVIDER_FAILED"); return; }
                         if (n > 0) { offset += n; written += n; lastProgress = System.currentTimeMillis(); }
                         // Under the lock so STARTED can never follow a stop() that retired u.
                         if (!u.started && written > 0) {

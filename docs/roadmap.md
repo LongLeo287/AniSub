@@ -2137,3 +2137,10 @@ are recycled in `finally` even when listeners throw. TDD RED/GREEN, independent
 review, full Android JVM tests, and `lintDebug` pass. See [Phase 201 evidence]
 (evidence/phase201-retire-inflight-hardsub.md) and [Phase 201 task]
 (tasks/ANISUB-PHASE201-2026-12-10.md).
+2026-12-10 Phase 202: closed the writer race where a concurrent stop/seek could
+re-arm the sink and emit one stale PCM chunk after the current-generation check.
+The writer now rechecks after `play()` and serializes the non-blocking write with
+the generation guard. TDD RED/GREEN, independent review, full Android JVM tests,
+and `lintDebug` pass. See [Phase 202 evidence]
+(evidence/phase202-stale-pcm-stop-race.md) and [Phase 202 task]
+(tasks/ANISUB-PHASE202-2026-12-10.md).

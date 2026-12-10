@@ -65,6 +65,28 @@ public class NarrationPipelineTest {
         public void release() { }
     }
 
+    /** Blocks output arming so stop can win between the writer's checks and its first write. */
+    static final class StopDuringArmSink implements NarrationPipeline.PcmSink {
+        final CountDownLatch playEntered = new CountDownLatch(1);
+        final CountDownLatch allowPlay = new CountDownLatch(1);
+        volatile boolean halted;
+        volatile int writes;
+        public void open(int sampleRate) { }
+        public void reset() { }
+        public void play() {
+            playEntered.countDown();
+            try { allowPlay.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        public int write(short[] pcm, int offset, int length) {
+            writes++;
+            return length;
+        }
+        public long playedFrames() { return writes == 0 ? 0 : RATE / 10; }
+        public void halt() { halted = true; }
+        public void release() { allowPlay.countDown(); }
+    }
+
     static final class Events implements NarrationPipeline.Listener {
         final BlockingQueue<String> q = new LinkedBlockingQueue<>();
         public void started(String id) { q.add("started:" + id); }
@@ -180,6 +202,18 @@ public class NarrationPipelineTest {
         events.none(300);
         assertTrue(sink.halts >= 1);
         assertEquals(0, p.preparedCount());
+    }
+
+    @Test public void stopBetweenOutputArmAndWriteCannotEmitStalePcm() throws Exception {
+        StopDuringArmSink gated = new StopDuringArmSink();
+        p = new NarrationPipeline(synth, gated, events, new RatePolicy(), 2000);
+        assertTrue(p.speak("arm-race", "Dừng trước PCM.", 1f));
+        assertTrue("writer must reach the output arm", gated.playEntered.await(5, TimeUnit.SECONDS));
+
+        p.stop();
+        gated.allowPlay.countDown();
+        events.none(400);
+        assertEquals("retired cue must not write after stop", 0, gated.writes);
     }
 
     @Test public void stopFromStartedCallbackCannotWriteAnotherPcmChunk() throws Exception {
