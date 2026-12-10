@@ -2192,3 +2192,10 @@ older OCR callback cannot narrate after reset. TDD RED/GREEN, full Android JVM
 tests (472), `lintDebug`, and independent review pass. See [Phase 208 evidence]
 (evidence/phase208-hardsub-key-release.md) and [Phase 208 task]
 (tasks/ANISUB-PHASE208-2026-12-10.md).
+2026-12-10 Phase 209: moved hardsub pipeline admission behind the active
+capture coordinator. OCR adapters now emit recognition events without mutating
+state; stopped callbacks cannot alter dedupe state, and recognized callbacks
+recycle frames even when admission throws. TDD RED/GREEN, full Android JVM
+tests (475), `lintDebug`, and independent review pass. See [Phase 209 evidence]
+(evidence/phase209-hardsub-admission-gate.md) and [Phase 209 task]
+(tasks/ANISUB-PHASE209-2026-12-10.md).

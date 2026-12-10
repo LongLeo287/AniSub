@@ -58,14 +58,30 @@ public class HardSubtitleCaptureSourceTest {
     }
     @Test public void ocrBoundaryTraceIsBoundedAndDoesNotLogRecognizedText() throws Exception {
         String source = ocrSource();
-        assertTrue(source.contains("hardsub ocr accepted"));
+        assertTrue(source.contains("hardsub ocr recognized"));
         assertTrue(source.contains("hardsub ocr empty"));
-        assertTrue(source.contains("pipeline.hardSubAbsent(sample)"));
         assertTrue(source.contains("hardsub ocr failed"));
-        assertTrue(source.contains("hardsub ocr pipeline-rejected"));
         assertTrue(source.contains("hardsub frame signal="));
         assertTrue(source.contains("hardsub roi signal="));
         assertFalse(source.contains("Log.i(\"AniSubOcr\", best"));
+        assertFalse("OCR adapter must not mutate pipeline state before lifecycle admission",
+                source.contains("pipeline.hardSub(") || source.contains("pipeline.hardSubAbsent("));
+    }
+
+    @Test public void producerGatesPipelineAdmissionThroughTheCaptureCoordinator() throws Exception {
+        String source = producerSource();
+        assertTrue(source.contains("coordinator.finishOcrAndAccept("));
+        assertTrue(source.contains("pipeline.hardSub(sample, text, confidence)"));
+        assertTrue(source.contains("pipeline.hardSubAbsent(sample)"));
+    }
+
+    @Test public void recognizedAdmissionRunsInsideFrameCleanupFinally() throws Exception {
+        String source = producerSource();
+        int callback = source.indexOf("public void onRecognized");
+        int admission = source.indexOf("coordinator.finishOcrAndAccept(", callback);
+        int cleanupTry = source.indexOf("try {", callback);
+        assertTrue("recognized callback must have a cleanup try block", cleanupTry >= 0);
+        assertTrue("pipeline admission must be inside frame cleanup", admission > cleanupTry);
     }
 
     @Test public void ocrUpscalesOnlyTheBoundedRoiBeforeRecognition() throws Exception {

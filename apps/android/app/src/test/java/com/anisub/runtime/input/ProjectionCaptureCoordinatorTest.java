@@ -38,4 +38,17 @@ public class ProjectionCaptureCoordinatorTest {
         assertFalse(coordinator.finishOcrAndAccept());
         assertTrue(coordinator.tryBeginOcr());
     }
+
+    @Test public void stoppedCaptureDoesNotRunAdmissionAction() {
+        ProjectionCaptureCoordinator coordinator = new ProjectionCaptureCoordinator();
+        assertTrue(coordinator.tryBeginOcr());
+        coordinator.stop();
+        final boolean[] called = {false};
+
+        assertNull(coordinator.finishOcrAndAccept(() -> {
+            called[0] = true;
+            return Boolean.TRUE;
+        }));
+        assertFalse(called[0]);
+    }
 }

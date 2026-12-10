@@ -208,8 +208,15 @@ public final class DebugHarnessActivity extends Activity {
                 bitmap.getRowBytes() * bitmap.getHeight(), roi, true, true);
         HardSubtitleOcr ocr = new HardSubtitleOcr(pipeline);
         ocr.recognize(bitmap, sample, new HardSubtitleOcr.Callback() {
-            public void onAccepted(SubtitleInputPipeline.Outcome outcome) {
-                log("ocr-fixture accepted=true confidence=" + outcome.cue.confidence);
+            public void onRecognized(String text, float confidence) {
+                SubtitleInputPipeline.Outcome outcome = pipeline.hardSub(sample, text, confidence);
+                log("ocr-fixture accepted=" + (outcome.decision == SubtitleInputPipeline.Decision.ACCEPT)
+                        + " confidence=" + confidence);
+                ocr.close(); bitmap.recycle();
+            }
+            public void onEmpty() {
+                pipeline.hardSubAbsent(sample);
+                log("ocr-fixture accepted=false decision=REJECTED");
                 ocr.close(); bitmap.recycle();
             }
             public void onRejected(SubtitleInputPipeline.Decision decision) {

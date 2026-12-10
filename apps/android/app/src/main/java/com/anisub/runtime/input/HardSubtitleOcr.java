@@ -24,14 +24,14 @@ import java.util.List;
  */
 public final class HardSubtitleOcr implements AutoCloseable {
     public interface Callback {
-        void onAccepted(SubtitleInputPipeline.Outcome outcome);
+        void onRecognized(String text, float confidence);
+        void onEmpty();
         void onRejected(SubtitleInputPipeline.Decision decision);
     }
 
     private final TextRecognizer latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
     private final TextRecognizer chinese = TextRecognition.getClient(
             new ChineseTextRecognizerOptions.Builder().build());
-    private final SubtitleInputPipeline pipeline;
 
     private static void trace(String message) {
         if (BuildConfig.DEBUG) android.util.Log.i("AniSubOcr", message);
@@ -39,7 +39,6 @@ public final class HardSubtitleOcr implements AutoCloseable {
 
     public HardSubtitleOcr(SubtitleInputPipeline pipeline) {
         if (pipeline == null) throw new IllegalArgumentException("pipeline");
-        this.pipeline = pipeline;
     }
 
     public void recognize(Bitmap frame, SubtitleInputPipeline.FrameSample sample, Callback callback) {
@@ -71,20 +70,12 @@ public final class HardSubtitleOcr implements AutoCloseable {
                         Text chineseText = (Text) values.get(1);
                         Recognition best = choose(latinText, chineseText);
                         if (best.text.isEmpty()) {
-                            pipeline.hardSubAbsent(sample);
+                            callback.onEmpty();
                             trace("hardsub ocr empty");
-                            callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
                             return;
                         }
-                        SubtitleInputPipeline.Outcome outcome = pipeline.hardSub(
-                                sample, best.text, best.confidence);
-                        if (outcome.decision == SubtitleInputPipeline.Decision.ACCEPT) {
-                            trace("hardsub ocr accepted");
-                            callback.onAccepted(outcome);
-                        } else {
-                            trace("hardsub ocr pipeline-rejected");
-                            callback.onRejected(outcome.decision);
-                        }
+                        callback.onRecognized(best.text, best.confidence);
+                        trace("hardsub ocr recognized");
                     } finally {
                         if (!ocrCrop.isRecycled()) ocrCrop.recycle();
                     }

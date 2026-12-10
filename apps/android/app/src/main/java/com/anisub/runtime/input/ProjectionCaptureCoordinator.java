@@ -2,6 +2,8 @@ package com.anisub.runtime.input;
 
 /** Small lifecycle gate preventing an unbounded OCR backlog. */
 public final class ProjectionCaptureCoordinator {
+    public interface Admission<T> { T run(); }
+
     private boolean active = true;
     private boolean ocrInFlight;
 
@@ -27,6 +29,16 @@ public final class ProjectionCaptureCoordinator {
         boolean deliver = active;
         ocrInFlight = false;
         return deliver;
+    }
+
+    /** Runs pipeline admission atomically with the active-capture check. */
+    public synchronized <T> T finishOcrAndAccept(Admission<T> admission) {
+        if (!ocrInFlight || !active || admission == null) return null;
+        try {
+            return admission.run();
+        } finally {
+            ocrInFlight = false;
+        }
     }
 
     public synchronized boolean active() { return active; }
