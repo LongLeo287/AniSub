@@ -2206,3 +2206,11 @@ foreground state. TDD RED/GREEN, full Android JVM tests (477), `lintDebug`, and
 independent review pass. See [Phase 210 evidence]
 (evidence/phase210-hardsub-delivery-identity.md) and [Phase 210 task]
 (tasks/ANISUB-PHASE210-2026-12-10.md).
+2026-12-10 Phase 211: bounded translation-model waiting. An observed stalled
+DownloadManager row now fails visibly after the watchdog window, while
+temporarily unknown telemetry is tolerated and continuously unavailable
+telemetry has its own bounded failure. Reset/generation invalidation prevents
+old progress callbacks from failing a new session. TDD RED/GREEN, full Android
+JVM tests (483), `lintDebug`, and independent review pass. See [Phase 211
+evidence](evidence/phase211-model-download-watchdog.md) and [Phase 211 task]
+(tasks/ANISUB-PHASE211-2026-12-10.md).

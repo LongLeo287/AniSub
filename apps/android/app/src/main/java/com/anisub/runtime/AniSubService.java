@@ -86,9 +86,12 @@ public final class AniSubService extends Service {
     private String modelStarted;
     private long modelGeneration, lastProgress;
     private Runnable modelPoll = () -> { };
+    private ModelDownloadWatchdog modelWatchdog;
     private final java.util.concurrent.ExecutorService progressWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final ModelProgressSampler progressSampler = new ModelProgressSampler(progressWorker::execute);
     static final long MODEL_POLL_MS = 2000;
+    /** A paused DownloadManager task must not hold narration forever; progress resets this timer. */
+    static final long MODEL_DOWNLOAD_STALL_MS = 10 * 60 * 1000L;
     /** The OPEN decision's translation setting, restored when the content changes (EPISODE/SOURCE_CHANGE). */
     private boolean openTranslate;
     private String openSource = LanguageTags.VI;
@@ -652,13 +655,15 @@ public final class AniSubService extends Service {
      * the session with TRANSLATE_MODEL_MISSING {reason:"DOWNLOAD_FAILED"|"NO_SPACE"}.
      */
     private void waitForModels(List<String> langs) {
-        modelQueue.clear(); modelQueue.addAll(langs); modelWait = true; modelStarted = null; final long gen = ++modelGeneration;
+        modelQueue.clear(); modelQueue.addAll(langs); modelWait = true; modelStarted = null;
+        modelWatchdog = new ModelDownloadWatchdog(MODEL_DOWNLOAD_STALL_MS);
+        final long gen = ++modelGeneration;
         lastProgress = -2;
         handler.removeCallbacks(modelPoll);
         modelPoll = () -> pollModels(gen);
         handler.post(modelPoll);
     }
-    private void stopModelWait() { modelWait = false; modelQueue.clear(); modelGeneration++; progressSampler.invalidate(); handler.removeCallbacks(modelPoll); }
+    private void stopModelWait() { modelWait = false; modelQueue.clear(); modelWatchdog = null; modelGeneration++; progressSampler.invalidate(); handler.removeCallbacks(modelPoll); }
     private void pollModels(final long gen) {
         if (gen != modelGeneration || !modelWait || session == null) return;
         final MlKitTranslation tr = host.translation();
@@ -690,6 +695,27 @@ public final class AniSubService extends Service {
         }
         progressSampler.sample(gen, tr::downloadProgress, handler::post, p -> {
             if (gen != modelGeneration || !modelWait) return;
+            ModelDownloadWatchdog.Decision watchdogDecision = modelWatchdog == null
+                    ? ModelDownloadWatchdog.Decision.WAIT
+                    : (p.length > 2 && p[2] > 0
+                    ? modelWatchdog.observe(p[0], SystemClock.elapsedRealtime())
+                    : modelWatchdog.observeUnknown(SystemClock.elapsedRealtime()));
+            if (watchdogDecision == ModelDownloadWatchdog.Decision.STALLED
+                    || watchdogDecision == ModelDownloadWatchdog.Decision.TELEMETRY_STALLED) {
+                modelWait = false;
+                modelWatchdog = null;
+                modelGeneration++;
+                progressSampler.invalidate();
+                handler.removeCallbacks(modelPoll);
+                String reason = watchdogDecision == ModelDownloadWatchdog.Decision.TELEMETRY_STALLED
+                        ? "DOWNLOAD_PROGRESS_UNAVAILABLE" : "DOWNLOAD_STALLED";
+                try { failTranslation(OpenRules.TRANSLATE_MODEL_MISSING,
+                        new JSONObject().put("language", lang).put("voiceLang", voiceLang)
+                                .put("missing", new JSONArray(new ArrayList<>(modelQueue)))
+                                .put("reason", reason)); } catch (JSONException ignored) { }
+                drain();
+                return;
+            }
             if (p[0] != lastProgress) {
                 lastProgress = p[0];
                 try {

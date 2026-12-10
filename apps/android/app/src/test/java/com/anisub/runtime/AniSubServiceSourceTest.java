@@ -23,6 +23,17 @@ public class AniSubServiceSourceTest {
         assertTrue(source.contains("progressSampler.invalidate()"));
     }
 
+    @Test public void modelDownloadWaitHasAStallWatchdogAndVisibleFailure() throws Exception {
+        String source = source();
+        assertTrue(source.contains("ModelDownloadWatchdog modelWatchdog"));
+        assertTrue(source.contains("ModelDownloadWatchdog.Decision.STALLED"));
+        assertTrue(source.contains("ModelDownloadWatchdog.Decision.TELEMETRY_STALLED"));
+        assertTrue(source.contains("p.length > 2 && p[2] > 0"));
+        assertTrue(source.contains("DOWNLOAD_STALLED"));
+        assertTrue(source.contains("DOWNLOAD_PROGRESS_UNAVAILABLE"));
+        assertTrue(source.contains("modelGeneration++"));
+    }
+
     @Test public void queueRetirementForgetsTranslationWork() throws Exception {
         assertTrue("speech admission retirement must release its translation item",
                 source().contains("forgetTranslation(scheduler, job.id)"));

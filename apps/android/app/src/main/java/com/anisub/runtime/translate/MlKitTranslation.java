@@ -249,15 +249,16 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     }
 
     /**
-     * Bytes {done, total} of ML Kit's model download(s) running for this app in the system
-     * DownloadManager (only this app's own downloads are visible); total is -1 when unknown.
-     * Not on the main thread (content-provider query).
+     * Bytes {done, total, active} of ML Kit's model download(s) running for this app in the system
+     * DownloadManager (only this app's own downloads are visible); total is -1 when unknown and
+     * active is 1 only when a matching row was observed. Not on the main thread (content-provider
+     * query).
      */
     public long[] downloadProgress() {
         long done = 0, total = 0; boolean unknown = false, any = false;
         try {
             android.app.DownloadManager dm = (android.app.DownloadManager) app.getSystemService(Context.DOWNLOAD_SERVICE);
-            if (dm == null) return new long[]{0, -1};
+            if (dm == null) return new long[]{0, -1, 0};
             android.app.DownloadManager.Query q = new android.app.DownloadManager.Query().setFilterByStatus(
                     android.app.DownloadManager.STATUS_PENDING | android.app.DownloadManager.STATUS_RUNNING | android.app.DownloadManager.STATUS_PAUSED);
             try (android.database.Cursor c = dm.query(q)) {
@@ -271,7 +272,7 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
                 }
             }
         } catch (RuntimeException ignored) { }
-        return new long[]{done, !any || unknown ? -1 : total};
+        return new long[]{done, !any || unknown ? -1 : total, any ? 1 : 0};
     }
 
     /** Deletes one model, including the files ML Kit leaves behind (asynchronous). Main thread. */
