@@ -97,6 +97,36 @@ public class HardSubtitleCaptureSourceTest {
         assertTrue("pipeline admission must be inside frame cleanup", admission > cleanupTry);
     }
 
+    @Test public void ocrRequestHasBoundedTokenizedTimeoutAndSyncFailureCleanup() throws Exception {
+        String source = producerSource();
+        assertTrue(source.contains("OCR_TIMEOUT_MS"));
+        assertTrue(source.contains("long ocrToken = coordinator.beginOcr()"));
+        assertTrue(source.contains("handler.postDelayed"));
+        assertTrue(source.contains("coordinator.finishOcr(requestToken)"));
+        assertTrue(source.contains("releaseOcrFrame(requestToken)"));
+    }
+
+    @Test public void stopReleasesTheOwnedOcrFrameEvenAfterTokenInvalidation() throws Exception {
+        String source = producerSource();
+        assertTrue(source.contains("private Bitmap activeOcrFrame"));
+        assertTrue(source.contains("releaseOcrFrame(requestToken)"));
+        int stop = source.indexOf("private synchronized void stopInternal");
+        int coordinatorStop = source.indexOf("coordinator.stop()", stop);
+        int release = source.indexOf("releaseOcrFrame(activeOcrToken)", stop);
+        assertTrue("stop must retire coordinator before releasing the owned frame",
+                stop >= 0 && coordinatorStop > stop && release > coordinatorStop);
+    }
+
+    @Test public void timeoutCancelsTheOwnedOcrCropHandle() throws Exception {
+        String producer = producerSource();
+        String ocr = ocrSource();
+        assertTrue(producer.contains("HardSubtitleOcr.Request activeOcrRequest"));
+        assertTrue(producer.contains("request != null) request.cancel()"));
+        assertTrue(ocr.contains("interface Request"));
+        assertTrue(ocr.contains("Request recognize("));
+        assertTrue(ocr.contains("implements Request"));
+    }
+
     @Test public void ocrUpscalesOnlyTheBoundedRoiBeforeRecognition() throws Exception {
         String source = ocrSource();
         assertTrue(source.contains("Bitmap.createScaledBitmap"));

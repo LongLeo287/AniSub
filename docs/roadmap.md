@@ -2214,3 +2214,10 @@ old progress callbacks from failing a new session. TDD RED/GREEN, full Android
 JVM tests (483), `lintDebug`, and independent review pass. See [Phase 211
 evidence](evidence/phase211-model-download-watchdog.md) and [Phase 211 task]
 (tasks/ANISUB-PHASE211-2026-12-10.md).
+2026-12-10 Phase 212: bounded the Android hardsub OCR request lifecycle.
+Every OCR request now has a token and timeout; stop invalidates admission
+before releasing its frame/crop, late callbacks cannot mutate a replacement
+capture, and synchronous setup failures recycle intermediate bitmaps. TDD
+RED/GREEN, full Android JVM tests (487), `lintDebug`, and independent review
+pass. See [Phase 212 evidence](evidence/phase212-hardsub-ocr-lifecycle.md) and
+[Phase 212 task](tasks/ANISUB-PHASE212-2026-12-10.md).

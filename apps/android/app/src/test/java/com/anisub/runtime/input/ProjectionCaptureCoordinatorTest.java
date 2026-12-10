@@ -51,4 +51,15 @@ public class ProjectionCaptureCoordinatorTest {
         }));
         assertFalse(called[0]);
     }
+
+    @Test public void staleRequestTokenCannotFinishAReplacementRequest() {
+        ProjectionCaptureCoordinator coordinator = new ProjectionCaptureCoordinator();
+        long oldToken = coordinator.beginOcr();
+        assertTrue(oldToken > 0L);
+        assertTrue(coordinator.finishOcr(oldToken));
+        long currentToken = coordinator.beginOcr();
+        assertTrue(currentToken > oldToken);
+        assertFalse(coordinator.finishOcr(oldToken));
+        assertTrue(coordinator.finishOcr(currentToken));
+    }
 }

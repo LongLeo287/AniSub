@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
  * write recognized text anywhere.</p>
  */
 public final class MediaProjectionSubtitleProducer implements AutoCloseable {
+    static final long OCR_TIMEOUT_MS = 3_000L;
     public interface ContextProvider {
         FrameContext current();
     }
@@ -58,6 +59,9 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
     private Listener listener;
     private SubtitleInputPipeline.Roi roi;
     private ProjectionCaptureClock clock;
+    private Bitmap activeOcrFrame;
+    private long activeOcrToken;
+    private HardSubtitleOcr.Request activeOcrRequest;
 
     public MediaProjectionSubtitleProducer(SubtitleInputPipeline pipeline) {
         if (pipeline == null) throw new IllegalArgumentException("pipeline");
@@ -128,8 +132,9 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
                 pipeline.reset(context.sessionId, context.generation);
             }
             if (clock.admit(context.generation, context.mediaPositionMs, now)
-                    != ProjectionCaptureClock.Decision.ACCEPT
-                    || !coordinator.tryBeginOcr()) return;
+                    != ProjectionCaptureClock.Decision.ACCEPT) return;
+            long ocrToken = coordinator.beginOcr();
+            if (ocrToken == 0L) return;
             bitmap = toBitmap(image);
             if (bitmap == null) { coordinator.finishOcr(); return; }
             int bytes = bitmap.getRowBytes() * bitmap.getHeight();
@@ -138,11 +143,14 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
                     bitmap.getWidth(), bitmap.getHeight(), bytes, roi, true, true);
             final Bitmap frame = bitmap;
             bitmap = null;
-            ocr.recognize(frame, sample, new HardSubtitleOcr.Callback() {
-                public void onRecognized(String text, float confidence) {
-                    try {
-                        SubtitleInputPipeline.Outcome outcome = coordinator.finishOcrAndAccept(
-                                () -> pipeline.hardSub(sample, text, confidence));
+            final long requestToken = ocrToken;
+            ownOcrFrame(requestToken, frame);
+            try {
+                HardSubtitleOcr.Request request = ocr.recognize(frame, sample, new HardSubtitleOcr.Callback() {
+                    public void onRecognized(String text, float confidence) {
+                        try {
+                            SubtitleInputPipeline.Outcome outcome = coordinator.finishOcrAndAccept(
+                                    requestToken, () -> pipeline.hardSub(sample, text, confidence));
                         // The coordinator gate is the cancellation linearization
                         // point. Do not hold its monitor while calling external
                         // code: listeners may synchronously stop capture.
@@ -151,25 +159,37 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
                             Listener current = listener;
                             if (current != null) current.onCue(outcome);
                         }
-                    } finally {
-                        if (!frame.isRecycled()) frame.recycle();
+                        } finally {
+                            releaseOcrFrame(requestToken);
+                        }
                     }
-                }
-                public void onEmpty() {
-                    try {
-                        coordinator.finishOcrAndAccept(() -> {
-                            pipeline.hardSubAbsent(sample);
-                            return Boolean.TRUE;
-                        });
-                    } finally {
-                        if (!frame.isRecycled()) frame.recycle();
+                    public void onEmpty() {
+                        try {
+                            coordinator.finishOcrAndAccept(requestToken, () -> {
+                                pipeline.hardSubAbsent(sample);
+                                return Boolean.TRUE;
+                            });
+                        } finally {
+                            releaseOcrFrame(requestToken);
+                        }
                     }
+                    public void onRejected(SubtitleInputPipeline.Decision decision) {
+                        coordinator.finishOcr(requestToken);
+                        releaseOcrFrame(requestToken);
+                    }
+                });
+                ownOcrRequest(requestToken, request);
+                if (!handler.postDelayed(() -> {
+                    coordinator.finishOcr(requestToken);
+                    releaseOcrFrame(requestToken);
+                }, OCR_TIMEOUT_MS)) {
+                    coordinator.finishOcr(requestToken);
+                    releaseOcrFrame(requestToken);
                 }
-                public void onRejected(SubtitleInputPipeline.Decision decision) {
-                    coordinator.finishOcr();
-                    if (!frame.isRecycled()) frame.recycle();
-                }
-            });
+            } catch (RuntimeException failed) {
+                coordinator.finishOcr(requestToken);
+                releaseOcrFrame(requestToken);
+            }
         } catch (RuntimeException ignored) {
             coordinator.finishOcr();
             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
@@ -207,8 +227,39 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
 
     public synchronized void stop() { stopInternal("stopped", true); }
 
+    private synchronized void ownOcrFrame(long token, Bitmap frame) {
+        activeOcrToken = token;
+        activeOcrFrame = frame;
+        activeOcrRequest = null;
+    }
+
+    private synchronized void ownOcrRequest(long token, HardSubtitleOcr.Request request) {
+        if (token != activeOcrToken || request == null) {
+            if (request != null) request.cancel();
+            return;
+        }
+        activeOcrRequest = request;
+    }
+
+    /** Idempotent ownership release; independent of coordinator token validity during stop. */
+    private void releaseOcrFrame(long token) {
+        Bitmap frame;
+        HardSubtitleOcr.Request request;
+        synchronized (this) {
+            if (token <= 0L || token != activeOcrToken) return;
+            frame = activeOcrFrame;
+            request = activeOcrRequest;
+            activeOcrFrame = null;
+            activeOcrToken = 0L;
+            activeOcrRequest = null;
+        }
+        if (request != null) request.cancel();
+        if (frame != null && !frame.isRecycled()) frame.recycle();
+    }
+
     private synchronized void stopInternal(String reason, boolean notify) {
         coordinator.stop();
+        releaseOcrFrame(activeOcrToken);
         if (virtualDisplay != null) { virtualDisplay.release(); virtualDisplay = null; }
         if (reader != null) { reader.close(); reader = null; }
         if (projection != null) {

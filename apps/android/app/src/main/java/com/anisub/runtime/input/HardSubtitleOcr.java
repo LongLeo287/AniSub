@@ -13,6 +13,7 @@ import com.google.mlkit.vision.common.InputImage;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Local OCR adapter for a single bounded subtitle ROI.
@@ -29,6 +30,24 @@ public final class HardSubtitleOcr implements AutoCloseable {
         void onRejected(SubtitleInputPipeline.Decision decision);
     }
 
+    /** Idempotent ownership handle for the crop retained by ML Kit tasks. */
+    public interface Request { void cancel(); }
+
+    private static final Request NOOP_REQUEST = () -> { };
+
+    private static final class BitmapRequest implements Request {
+        private final Bitmap bitmap;
+        private final AtomicBoolean released = new AtomicBoolean();
+
+        BitmapRequest(Bitmap bitmap) { this.bitmap = bitmap; }
+
+        @Override public void cancel() {
+            if (released.compareAndSet(false, true) && bitmap != null && !bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
+        }
+    }
+
     private final TextRecognizer latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
     private final TextRecognizer chinese = TextRecognition.getClient(
             new ChineseTextRecognizerOptions.Builder().build());
@@ -41,29 +60,36 @@ public final class HardSubtitleOcr implements AutoCloseable {
         if (pipeline == null) throw new IllegalArgumentException("pipeline");
     }
 
-    public void recognize(Bitmap frame, SubtitleInputPipeline.FrameSample sample, Callback callback) {
+    public Request recognize(Bitmap frame, SubtitleInputPipeline.FrameSample sample, Callback callback) {
         if (frame == null || sample == null || callback == null
                 || !InputContracts.validFrame(new InputContracts.Frame(
                 sample.width, sample.height, sample.bytes, sample.trustedProducer))
                 || sample.subtitleRoi == null
                 || !sample.subtitleRoi.fits(sample.width, sample.height)) {
             if (callback != null) callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
-            return;
+            return NOOP_REQUEST;
         }
         SubtitleInputPipeline.Roi roi = sample.subtitleRoi;
         trace("hardsub frame signal=" + (hasBrightSignal(frame) ? "1" : "0"));
-        Bitmap crop = Bitmap.createBitmap(frame, roi.left, roi.top,
-                roi.right - roi.left, roi.bottom - roi.top);
-        int ocrWidth = Math.min(1600, Math.max(crop.getWidth(), crop.getWidth() * 2));
-        int ocrHeight = Math.min(640, Math.max(crop.getHeight(), crop.getHeight() * 2));
-        final Bitmap ocrCrop = Bitmap.createScaledBitmap(crop, ocrWidth, ocrHeight, true);
-        if (ocrCrop != crop && !crop.isRecycled()) crop.recycle();
-        ocrCrop.setHasAlpha(false);
-        trace("hardsub roi signal=" + (hasBrightSignal(ocrCrop) ? "1" : "0"));
-        InputImage image = InputImage.fromBitmap(ocrCrop, 0);
-        Task<Text> latinTask = latin.process(image);
-        Task<Text> chineseTask = chinese.process(image);
-        com.google.android.gms.tasks.Tasks.whenAllSuccess(latinTask, chineseTask)
+        Bitmap crop = null;
+        Bitmap ocrCrop = null;
+        BitmapRequest request = null;
+        try {
+            crop = Bitmap.createBitmap(frame, roi.left, roi.top,
+                    roi.right - roi.left, roi.bottom - roi.top);
+            int ocrWidth = Math.min(1600, Math.max(crop.getWidth(), crop.getWidth() * 2));
+            int ocrHeight = Math.min(640, Math.max(crop.getHeight(), crop.getHeight() * 2));
+            ocrCrop = Bitmap.createScaledBitmap(crop, ocrWidth, ocrHeight, true);
+            if (ocrCrop != crop && !crop.isRecycled()) { crop.recycle(); crop = null; }
+            ocrCrop.setHasAlpha(false);
+            trace("hardsub roi signal=" + (hasBrightSignal(ocrCrop) ? "1" : "0"));
+            InputImage image = InputImage.fromBitmap(ocrCrop, 0);
+            Task<Text> latinTask = latin.process(image);
+            Task<Text> chineseTask = chinese.process(image);
+            final Bitmap resultCrop = ocrCrop;
+            request = new BitmapRequest(resultCrop);
+            final BitmapRequest ownedRequest = request;
+            com.google.android.gms.tasks.Tasks.whenAllSuccess(latinTask, chineseTask)
                 .addOnSuccessListener(values -> {
                     try {
                         Text latinText = (Text) values.get(0);
@@ -77,14 +103,23 @@ public final class HardSubtitleOcr implements AutoCloseable {
                         callback.onRecognized(best.text, best.confidence);
                         trace("hardsub ocr recognized");
                     } finally {
-                        if (!ocrCrop.isRecycled()) ocrCrop.recycle();
+                        ownedRequest.cancel();
                     }
                 })
                 .addOnFailureListener(error -> {
-                    if (!ocrCrop.isRecycled()) ocrCrop.recycle();
+                    ownedRequest.cancel();
                     trace("hardsub ocr failed");
                     callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
                 });
+        } catch (RuntimeException failed) {
+            if (request != null) request.cancel();
+            else {
+                if (ocrCrop != null && !ocrCrop.isRecycled()) ocrCrop.recycle();
+                if (crop != null && !crop.isRecycled()) crop.recycle();
+            }
+            throw failed;
+        }
+        return request == null ? NOOP_REQUEST : request;
     }
 
     private static Recognition choose(Text latin, Text chinese) {
