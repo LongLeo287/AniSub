@@ -5,8 +5,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /** Immutable catalog/readiness snapshot. AI and SYSTEM defaults are deliberately independent. */
 public final class VoiceRegistry {
@@ -43,9 +45,16 @@ public final class VoiceRegistry {
         } catch(java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
     private final List<Entry> entries; private final AniSubPrefs prefs; private final String protectedPack;
+    private final Map<String, String> preferredPacks;
     public VoiceRegistry(VoiceCatalog catalog, PackStates states, List<SystemVoice> systems, AniSubPrefs prefs) {
         this.prefs=prefs; List<Entry> all=new ArrayList<>();
         protectedPack=catalog.defaultPack()==null?null:catalog.defaultPack().id;
+        Map<String, String> preferred = new HashMap<>();
+        for (String language : VoiceCatalog.LANGUAGES) {
+            VoiceCatalog.Pack pack = catalog.forLanguage(language);
+            if (pack != null) preferred.put(language, pack.id);
+        }
+        preferredPacks = Collections.unmodifiableMap(preferred);
         for(VoiceCatalog.Pack p:catalog.packs)for(VoiceCatalog.Voice v:p.voices)
             all.add(new Entry(v.id,Kind.AI,p.language,v.name,v.gender,v.accent,p.id,null,null,states.voiceInstalled(p.id,v),prefs.voiceEnabled(v.id),v.speakerId));
         if(systems!=null)for(SystemVoice s:systems)all.add(new Entry(s.id,Kind.SYSTEM,s.language,s.voiceName,
@@ -57,6 +66,15 @@ public final class VoiceRegistry {
     public Entry defaultVoice(Kind kind,String language){
         Entry chosen=find(prefs.defaultVoice(kind.name(),language));
         if(chosen!=null&&chosen.kind==kind&&chosen.language.equals(language)&&chosen.usable())return chosen;
+        if (kind == Kind.AI) {
+            String preferredPack = preferredPacks.get(language);
+            if (preferredPack != null) {
+                for (Entry e : entries) {
+                    if (e.kind == kind && e.language.equals(language)
+                            && preferredPack.equals(e.packId) && e.usable()) return e;
+                }
+            }
+        }
         for(Entry e:entries)if(e.kind==kind&&e.language.equals(language)&&e.usable())return e;
         return null;
     }

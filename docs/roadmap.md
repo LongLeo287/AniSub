@@ -2272,3 +2272,13 @@ review pass. OCR accuracy, provider discovery, real AniBox timing,
 physical-device acoustics, and signed-release gates remain NOT VERIFIED. See
 [Phase 218 evidence](evidence/phase218-cross-bucket-source-dedupe.md) and
 [Phase 218 task](tasks/ANISUB-PHASE218-2026-12-10.md).
+2026-12-10 Phase 219: made unspecified AI voice selection deterministic. A
+saved usable voice wins; otherwise the registry prefers the stable default pack
+for the language and then falls back to another usable voice of that language.
+Reordered catalogs therefore keep VAIS as the Vietnamese default while explicit
+Cake selection remains honored. TDD RED/GREEN, full Android JVM tests (505),
+`lintDebug`, and independent review pass. Pronunciation quality, regional
+coverage, TVB-era voice style, real AniBox timing, physical-device acoustics,
+and signed-release gates remain NOT VERIFIED. See [Phase 219 evidence]
+(evidence/phase219-deterministic-default-voice.md) and [Phase 219 task]
+(tasks/ANISUB-PHASE219-2026-12-10.md).
