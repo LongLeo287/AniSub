@@ -2144,3 +2144,11 @@ the generation guard. TDD RED/GREEN, independent review, full Android JVM tests,
 and `lintDebug` pass. See [Phase 202 evidence]
 (evidence/phase202-stale-pcm-stop-race.md) and [Phase 202 task]
 (tasks/ANISUB-PHASE202-2026-12-10.md).
+2026-12-10 Phase 203: added a regression gate for the approved Cake Piper
+speaker boundary. A temporary five-speaker RED check correctly failed against
+the current catalog; the retained GREEN check locks the two approved voices
+(sid0/sid2) and keeps sid1/sid3/sid4 out until provenance/owner approval exists.
+Full Android unit tests (465) and `lintDebug` pass. This does not establish
+acoustic quality, automatic character casting, TVB-style acting, or real AniBox
+timing. See [Phase 203 evidence](evidence/phase203-cake-speaker-catalog.md) and
+[Phase 203 task](tasks/ANISUB-PHASE203-2026-12-10.md).

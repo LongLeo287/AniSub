@@ -4,10 +4,28 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import static org.junit.Assert.*;
 
 /** The debug benchmark candidate must remain a real, validated Piper pack descriptor. */
 public class VoiceCatalogCandidateTest {
+    @Test public void cakePackExposesOnlyApprovedVietnameseSpeakers() throws Exception {
+        String json = new String(Files.readAllBytes(Paths.get("src/main/assets/voice-catalog.json")), StandardCharsets.UTF_8);
+        VoiceCatalog.Pack pack = VoiceCatalog.parse(json).find("vi-cake-piper-pgl-v4");
+        assertNotNull("Cake benchmark pack must be explicit", pack);
+        assertEquals(2, pack.voices.size());
+        Set<String> ids = new HashSet<>();
+        for (VoiceCatalog.Voice voice : pack.voices) ids.add(voice.id);
+        assertEquals(new HashSet<>(Arrays.asList("cake-ngoc-lan", "cake-quang-huy")), ids);
+        assertVoice(pack, "cake-ngoc-lan", 0, "female", "north");
+        assertVoice(pack, "cake-quang-huy", 2, "male", "north");
+        assertNull(pack.voice("cake-minh-anh"));
+        assertNull(pack.voice("cake-thu-ha"));
+        assertNull(pack.voice("cake-yen-nhi"));
+    }
+
     @Test public void vivosLowCandidateIsCataloguedForBenchmarking() throws Exception {
         String json = new String(Files.readAllBytes(Paths.get("src/main/assets/voice-catalog.json")), StandardCharsets.UTF_8);
         VoiceCatalog.Pack pack = VoiceCatalog.parse(json).find("vi-vivos-x-low");
@@ -18,5 +36,14 @@ public class VoiceCatalogCandidateTest {
         assertEquals(1, pack.voices.size());
         assertEquals(0, pack.voices.get(0).speakerId);
         assertTrue(pack.totalBytes < 64L * 1024 * 1024);
+    }
+
+    private static void assertVoice(VoiceCatalog.Pack pack, String id, int speakerId,
+                                    String gender, String accent) {
+        VoiceCatalog.Voice voice = pack.voice(id);
+        assertNotNull("missing Cake speaker " + id, voice);
+        assertEquals(speakerId, voice.speakerId);
+        assertEquals(gender, voice.gender);
+        assertEquals(accent, voice.accent);
     }
 }
