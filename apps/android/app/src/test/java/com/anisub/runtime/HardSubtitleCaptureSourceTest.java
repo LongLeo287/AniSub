@@ -51,6 +51,19 @@ public class HardSubtitleCaptureSourceTest {
         assertFalse(source.substring(start, accept).contains("inputPipeline.reset"));
     }
 
+    @Test public void queuedHardsubDeliveryIsBoundToItsCaptureInstance() throws Exception {
+        String source = source();
+        assertTrue(source.contains("acceptHardSubtitle(capture, outcome)"));
+        assertTrue(source.contains("private void acceptHardSubtitle(MediaProjectionSubtitleProducer capture,"));
+        assertTrue(source.contains("if (capture != hardCapture) return;"));
+    }
+
+    @Test public void failedStartCannotStopForegroundForAReplacementCapture() throws Exception {
+        String source = source();
+        assertTrue(source.contains("boolean currentCapture = hardCapture == capture"));
+        assertTrue(source.contains("if (currentCapture) stopHardSubtitleForeground();"));
+    }
+
     @Test public void debugTraceMarksAcceptedHardsubWithoutLoggingCueText() throws Exception {
         String source = source();
         assertTrue(source.contains("trace(\"hardsub accepted\")"));

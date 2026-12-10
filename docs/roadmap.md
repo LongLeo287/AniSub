@@ -2199,3 +2199,10 @@ recycle frames even when admission throws. TDD RED/GREEN, full Android JVM
 tests (475), `lintDebug`, and independent review pass. See [Phase 209 evidence]
 (evidence/phase209-hardsub-admission-gate.md) and [Phase 209 task]
 (tasks/ANISUB-PHASE209-2026-12-10.md).
+2026-12-10 Phase 210: bound queued hardsub delivery and foreground cleanup to
+the originating capture instance. Stale outcomes from stopped/replaced
+captures are rejected, and a failed old start cannot remove the new capture's
+foreground state. TDD RED/GREEN, full Android JVM tests (477), `lintDebug`, and
+independent review pass. See [Phase 210 evidence]
+(evidence/phase210-hardsub-delivery-identity.md) and [Phase 210 task]
+(tasks/ANISUB-PHASE210-2026-12-10.md).

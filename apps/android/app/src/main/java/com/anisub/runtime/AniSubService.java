@@ -226,20 +226,32 @@ public final class AniSubService extends Service {
         if (!com.anisub.runtime.input.ProjectionCapturePolicy.validDisplay(width, height)) {
             projection.stop(); stopHardSubtitleForeground(); return;
         }
-        hardCapture = new MediaProjectionSubtitleProducer(inputPipeline);
-        boolean started = hardCapture.start(projection, width, height,
+        final MediaProjectionSubtitleProducer capture = new MediaProjectionSubtitleProducer(inputPipeline);
+        hardCapture = capture;
+        boolean started = capture.start(projection, width, height,
                 ProjectionCaptureConfig.defaultRoi(width, height),
                 () -> session == null ? null : new MediaProjectionSubtitleProducer.FrameContext(
                         session, revision, mediaNow(), playing),
                 new MediaProjectionSubtitleProducer.Listener() {
-                    public void onCue(SubtitleInputPipeline.Outcome outcome) { handler.post(() -> acceptHardSubtitle(outcome)); }
-                    public void onStopped(String reason) { handler.post(() -> stopHardSubtitleForeground()); }
+                    public void onCue(SubtitleInputPipeline.Outcome outcome) {
+                        handler.post(() -> acceptHardSubtitle(capture, outcome));
+                    }
+                    public void onStopped(String reason) {
+                        handler.post(() -> finishHardSubtitleCapture(capture));
+                    }
                 });
-        if (!started) { hardCapture.close(); hardCapture = null; stopHardSubtitleForeground(); }
+        if (!started) {
+            boolean currentCapture = hardCapture == capture;
+            if (currentCapture) hardCapture = null;
+            capture.close();
+            if (currentCapture) stopHardSubtitleForeground();
+        }
     }
 
-    private void acceptHardSubtitle(SubtitleInputPipeline.Outcome outcome) {
-        if (outcome == null || outcome.cue == null || session == null || !playing
+    private void acceptHardSubtitle(MediaProjectionSubtitleProducer capture,
+                                    SubtitleInputPipeline.Outcome outcome) {
+        if (capture == null || capture != hardCapture || outcome == null || outcome.cue == null
+                || session == null || !playing
                 || !session.equals(outcome.cue.sessionId) || revision != outcome.cue.generation) return;
         long now = mediaNow();
         if (outcome.cue.endMs <= now) return;
@@ -254,6 +266,12 @@ public final class AniSubService extends Service {
         trace("hardsub accepted");
         noteForDetection(job.clean);
         drain();
+    }
+
+    private void finishHardSubtitleCapture(MediaProjectionSubtitleProducer capture) {
+        if (capture != hardCapture) return;
+        hardCapture = null;
+        stopHardSubtitleForeground();
     }
 
     private void startHardSubtitleForeground() {
