@@ -21,4 +21,21 @@ public class ProjectionCaptureCoordinatorTest {
         coordinator.start();
         assertTrue(coordinator.tryBeginOcr());
     }
+
+    @Test public void stoppedCaptureCannotDeliverAnInFlightCue() {
+        ProjectionCaptureCoordinator coordinator = new ProjectionCaptureCoordinator();
+        assertTrue(coordinator.tryBeginOcr());
+        coordinator.stop();
+
+        assertFalse(coordinator.finishOcrAndAccept());
+    }
+
+    @Test public void activeCaptureDeliversAnInFlightCueExactlyOnce() {
+        ProjectionCaptureCoordinator coordinator = new ProjectionCaptureCoordinator();
+        assertTrue(coordinator.tryBeginOcr());
+
+        assertTrue(coordinator.finishOcrAndAccept());
+        assertFalse(coordinator.finishOcrAndAccept());
+        assertTrue(coordinator.tryBeginOcr());
+    }
 }

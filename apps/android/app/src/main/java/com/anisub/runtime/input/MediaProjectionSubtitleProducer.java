@@ -140,9 +140,18 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
             bitmap = null;
             ocr.recognize(frame, sample, new HardSubtitleOcr.Callback() {
                 public void onAccepted(SubtitleInputPipeline.Outcome outcome) {
-                    coordinator.finishOcr();
-                    listener.onCue(outcome);
-                    if (!frame.isRecycled()) frame.recycle();
+                    boolean deliver = coordinator.finishOcrAndAccept();
+                    try {
+                        // The coordinator gate is the cancellation linearization
+                        // point. Do not hold its monitor while calling external
+                        // code: listeners may synchronously stop capture.
+                        if (deliver && coordinator.active()) {
+                            Listener current = listener;
+                            if (current != null) current.onCue(outcome);
+                        }
+                    } finally {
+                        if (!frame.isRecycled()) frame.recycle();
+                    }
                 }
                 public void onRejected(SubtitleInputPipeline.Decision decision) {
                     coordinator.finishOcr();

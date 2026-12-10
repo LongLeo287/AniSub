@@ -2130,3 +2130,10 @@ passed. This is an input-admission correctness gate; OCR character accuracy
 and real-provider acoustic timing remain separate evidence gates. See
 [Phase 200 evidence](evidence/phase200-hardsub-persistent-dedupe.md) and
 [Phase 200 task](tasks/ANISUB-PHASE200-2026-12-10.md).
+2026-12-10 Phase 201: retired in-flight hardsub OCR callbacks when capture is
+stopped. Delivery is now gated atomically, listener code runs outside the
+coordinator monitor to avoid stop/callback lock inversion, and captured frames
+are recycled in `finally` even when listeners throw. TDD RED/GREEN, independent
+review, full Android JVM tests, and `lintDebug` pass. See [Phase 201 evidence]
+(evidence/phase201-retire-inflight-hardsub.md) and [Phase 201 task]
+(tasks/ANISUB-PHASE201-2026-12-10.md).

@@ -17,5 +17,17 @@ public final class ProjectionCaptureCoordinator {
 
     public synchronized void finishOcr() { ocrInFlight = false; }
 
+    /**
+     * Completes the in-flight request and reports whether its result may be
+     * delivered. The return value is the cancellation linearization point;
+     * external listener code must be invoked outside this monitor.
+     */
+    public synchronized boolean finishOcrAndAccept() {
+        if (!ocrInFlight) return false;
+        boolean deliver = active;
+        ocrInFlight = false;
+        return deliver;
+    }
+
     public synchronized boolean active() { return active; }
 }
