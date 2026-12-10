@@ -24,4 +24,11 @@ public class SessionGateTest {
         assertFalse(gate.preflightOpen("", 0, 1));
         assertTrue(gate.accept("PLAY", "current", 0, 2));
     }
+
+    @Test public void seekMustAdvanceRevisionBeforeCaptureCanMoveBackward() {
+        SessionGate gate = new SessionGate();
+        assertTrue(gate.accept("OPEN", "current", 3, 1));
+        assertFalse(gate.accept("SEEK", "current", 3, 2));
+        assertTrue(gate.accept("SEEK", "current", 4, 3));
+    }
 }

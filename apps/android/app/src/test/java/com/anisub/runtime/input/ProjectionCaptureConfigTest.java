@@ -20,4 +20,12 @@ public class ProjectionCaptureConfigTest {
         assertEquals(ProjectionCaptureClock.Decision.ACCEPT, clock.admit(7, 250, 250));
         assertEquals(ProjectionCaptureClock.Decision.STALE, clock.admit(6, 500, 500));
     }
+
+    @Test public void frameClockRejectsBackwardMediaPositionWithoutPoisoningClock() {
+        ProjectionCaptureClock clock = new ProjectionCaptureClock("s", 7);
+
+        assertEquals(ProjectionCaptureClock.Decision.ACCEPT, clock.admit(7, 1000, 0));
+        assertEquals(ProjectionCaptureClock.Decision.STALE, clock.admit(7, 900, 250));
+        assertEquals(ProjectionCaptureClock.Decision.ACCEPT, clock.admit(7, 1100, 500));
+    }
 }

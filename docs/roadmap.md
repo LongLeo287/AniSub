@@ -2168,3 +2168,12 @@ emulator functional evidence only: acoustic quality, P650, real AniBox timing,
 physical device, and signed release remain NOT VERIFIED. See [Phase 205
 evidence](evidence/phase205-cake-voice-emulator.md) and [Phase 205 task]
 (tasks/ANISUB-PHASE205-2026-12-10.md).
+2026-12-10 Phase 206: made hard-subtitle capture ordering explicit. The
+projection clock rejects backward media positions without poisoning its cadence
+state, while SessionGate rejects same-revision playback discontinuities so a
+legitimate seek creates the new capture generation required to accept the new
+position. TDD RED/GREEN, full Android JVM tests (468), `lintDebug`, and
+independent review pass. OCR accuracy, real AniBox timing, acoustic quality,
+physical-device, and signed-release gates remain NOT VERIFIED. See [Phase 206
+evidence](evidence/phase206-projection-clock-order.md) and [Phase 206 task]
+(tasks/ANISUB-PHASE206-2026-12-10.md).

@@ -25,7 +25,8 @@ public final class SessionGate {
         if ("OPEN".equals(type)) {
             return commitOpen(session, revision, seq);
         } else {
-            if (e == null || e.closed || !session.equals(current) || revision < e.revision || seq <= e.seq) return false;
+            if (e == null || e.closed || !session.equals(current) || revision < e.revision
+                    || seq <= e.seq || requiresRevisionAdvance(type, revision, e.revision)) return false;
         }
         e.revision = revision; e.seq = seq;
         if ("CLOSE".equals(type)) { e.closed = true; current = null; }
@@ -34,6 +35,13 @@ public final class SessionGate {
     private static boolean valid(String session, long revision, long seq) {
         return session != null && session.length() > 0 && session.length() <= 80
                 && revision >= 0 && seq > 0;
+    }
+    /** Playback discontinuities must open a new generation for capture and inference work. */
+    private static boolean requiresRevisionAdvance(String type, long revision, long previousRevision) {
+        if (revision > previousRevision) return false;
+        return "PAUSE".equals(type) || "SEEK".equals(type) || "STOP".equals(type)
+                || "PLAYBACK_SPEED".equals(type) || "EPISODE_CHANGE".equals(type)
+                || "SOURCE_CHANGE".equals(type);
     }
     public void closeCurrent() { if (current != null) entries.get(current).closed = true; current = null; }
 }
