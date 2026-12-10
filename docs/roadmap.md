@@ -2152,3 +2152,11 @@ Full Android unit tests (465) and `lintDebug` pass. This does not establish
 acoustic quality, automatic character casting, TVB-style acting, or real AniBox
 timing. See [Phase 203 evidence](evidence/phase203-cake-speaker-catalog.md) and
 [Phase 203 task](tasks/ANISUB-PHASE203-2026-12-10.md).
+2026-12-10 Phase 204: mapped an ONNX speaker/catalog mismatch from generic
+`PROVIDER_FAILED` to explicit `MODEL_INCOMPATIBLE`. The classifier is
+cycle-safe across wrapped causes and preserves corrupt, missing-pack, native,
+and generic error codes. TDD RED/GREEN, 466 Android unit tests, `lintDebug`,
+and independent review pass. This is an error-boundary gate, not acoustic or
+real AniBox timing evidence. See [Phase 204 evidence]
+(evidence/phase204-speaker-model-mismatch.md) and [Phase 204 task]
+(tasks/ANISUB-PHASE204-2026-12-10.md).

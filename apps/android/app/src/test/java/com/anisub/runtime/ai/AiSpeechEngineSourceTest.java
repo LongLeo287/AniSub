@@ -8,6 +8,19 @@ import static org.junit.Assert.*;
 
 /** Guards the native-load deadline from regressing to a non-cancellable warm-up. */
 public class AiSpeechEngineSourceTest {
+    @Test public void speakerMismatchIsClassifiedAsModelIncompatible() {
+        assertEquals("MODEL_INCOMPATIBLE", AiSpeechEngine.classifyLoadFailure(
+                new IllegalArgumentException("MODEL_SPEAKER_MISMATCH")));
+        Throwable deep = new IllegalArgumentException("MODEL_SPEAKER_MISMATCH");
+        for (int i = 0; i < 24; i++) deep = new RuntimeException("native wrapper", deep);
+        assertEquals("MODEL_INCOMPATIBLE", AiSpeechEngine.classifyLoadFailure(deep));
+        Throwable cycleStart = new RuntimeException("cycle-start");
+        Throwable cycleEnd = new IllegalArgumentException("MODEL_SPEAKER_MISMATCH");
+        cycleStart.initCause(cycleEnd);
+        cycleEnd.initCause(cycleStart);
+        assertEquals("MODEL_INCOMPATIBLE", AiSpeechEngine.classifyLoadFailure(cycleStart));
+    }
+
     @Test public void loadWarmupUsesThePerLoadCancellationToken() throws Exception {
         String source = new String(Files.readAllBytes(Paths.get(
                 "src/main/java/com/anisub/runtime/ai/AiSpeechEngine.java")), StandardCharsets.UTF_8);
@@ -28,7 +41,8 @@ public class AiSpeechEngineSourceTest {
         assertTrue("native load must select an ABI", source.contains("ModelCompatibility.selectAbi"));
         assertTrue("incompatible model must be explicit", source.contains("MODEL_INCOMPATIBLE"));
         assertTrue("incompatible model must preserve its error code",
-                source.contains("m.contains(\"MODEL_INCOMPATIBLE\")"));
+                source.contains("failure = classifyLoadFailure(t)")
+                        && source.contains("message.contains(\"MODEL_INCOMPATIBLE\")"));
         assertTrue("compatibility gate must precede native preparation", gate >= 0 && gate < prepare && gate < construct);
     }
 

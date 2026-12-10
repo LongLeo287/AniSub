@@ -153,11 +153,7 @@ public final class AiSpeechEngine {
                 p = new NarrationPipeline(s, new AudioTrackSink(), new Relay(), rates, STALL_MS);
                 if (!p.prepareOutput()) failure = "PROVIDER_FAILED";
             } catch (Throwable t) {
-                String m = t.getMessage() == null ? "" : t.getMessage();
-                failure = m.contains("MODEL_INCOMPATIBLE") ? "MODEL_INCOMPATIBLE"
-                        : t instanceof java.io.IOException && m.contains("CORRUPT") ? "MODEL_CORRUPT"
-                        : t instanceof java.io.IOException && m.contains("VOICE_PACK_MISSING") ? "VOICE_PACK_MISSING"
-                        : t instanceof UnsatisfiedLinkError ? "NATIVE_UNAVAILABLE" : "PROVIDER_FAILED";
+                failure = classifyLoadFailure(t);
             }
             boolean accepted;
             synchronized (AiSpeechEngine.this) {
@@ -195,6 +191,29 @@ public final class AiSpeechEngine {
     public void setVoice(String id) {
         voiceId = id;
     }
+
+    /** Converts bounded native/model failures to stable user-facing runtime codes without exposing paths. */
+    static String classifyLoadFailure(Throwable failure) {
+        boolean corrupt = false, missing = false, nativeUnavailable = false;
+        java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(
+                new java.util.IdentityHashMap<Throwable, Boolean>());
+        Throwable current = failure;
+        while (current != null && seen.add(current)) {
+            String message = current.getMessage() == null ? "" : current.getMessage();
+            if (message.contains("MODEL_INCOMPATIBLE") || message.contains("MODEL_SPEAKER_MISMATCH"))
+                return "MODEL_INCOMPATIBLE";
+            if (current instanceof java.io.IOException && message.contains("CORRUPT")) corrupt = true;
+            if (current instanceof java.io.IOException && message.contains("VOICE_PACK_MISSING")) missing = true;
+            if (current instanceof UnsatisfiedLinkError) nativeUnavailable = true;
+            Throwable next = current.getCause();
+            if (next == current) break;
+            current = next;
+        }
+        return corrupt ? "MODEL_CORRUPT"
+                : missing ? "VOICE_PACK_MISSING"
+                : nativeUnavailable ? "NATIVE_UNAVAILABLE" : "PROVIDER_FAILED";
+    }
+
     /** New OPEN/preview retires the prior pipeline before taking a fresh model/config snapshot. */
     public void configure(String lang, String id, AniSubPrefs.Snapshot snapshot) {
         synchronized (this) {
