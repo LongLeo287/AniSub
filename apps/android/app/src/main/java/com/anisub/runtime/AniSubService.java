@@ -67,6 +67,13 @@ public final class AniSubService extends Service {
     private final LinkedHashMap<String, Long> prefetchStartedAt = new LinkedHashMap<>();
     private final RecentCueIds seen = new RecentCueIds();
     private final CueTimeline timeline = new CueTimeline();
+    /** Bounded callback identity retained while an aliased timeline entry awaits promotion. */
+    private final LinkedHashMap<String, String> timelineCallbackIds =
+            new LinkedHashMap<String, String>(CueTimeline.MAX_CUES, .75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > CueTimeline.MAX_CUES;
+                }
+            };
     private final CueIntake intake = new CueIntake(seen, timeline);
     private TranslationScheduler scheduler;
     private SpeechEngine engine;
@@ -472,6 +479,17 @@ public final class AniSubService extends Service {
                     if (outcome.cue != null) {
                         job.text = outcome.cue.text;
                         job.clean = TextCleaner.clean(job.text);
+                        if (outcome.replacedCueId != null) {
+                            if (seen.contains(outcome.replacedCueId)) {
+                                job.callbackId = job.id;
+                                job.id = outcome.replacedCueId;
+                            } else if (isLiveCueIdentity(outcome.replacedCueId)) {
+                                // The rolling terminal history may have evicted an old id while
+                                // its hardsub job is still live. Drop the softsub rather than
+                                // admitting a second speech job under its transport id.
+                                continue;
+                            }
+                        }
                     }
                     // Keep duplicate snapshots for reconciliation; CueIntake
                     // still owns transport-id dedupe and visible-snapshot state.
@@ -487,7 +505,12 @@ public final class AniSubService extends Service {
                 for (Job job : incoming) {
                     if (job == null) continue;
                     CueIntake.Route route = intake.route(job.id, job.start, mediaNow(), timelineBatch);
-                    if (route == CueIntake.Route.TIMELINE) { addToTimeline(job); continue; }
+                    if (route == CueIntake.Route.TIMELINE) {
+                        if (job.callbackId != null && !job.callbackId.equals(job.id)) {
+                            timelineCallbackIds.put(job.id, job.callbackId);
+                        }
+                        addToTimeline(job); continue;
+                    }
                     if (route == CueIntake.Route.DUPLICATE) continue; // queued/spoken already, or the timeline owns it
                     if (queue.size() >= QUEUE
                             || pendingQueueCapacity(queue.size(), pausedQueue.size(), active != null && !active.started) <= 0) {
@@ -569,6 +592,7 @@ public final class AniSubService extends Service {
     private void resetContent() {
         stopModelWait();
         timeline.clear();
+        timelineCallbackIds.clear();
         clearLastSnapshotIdentity();
         providerFailures.clear();
         prefetchStartedAt.clear();
@@ -623,6 +647,13 @@ public final class AniSubService extends Service {
                 job.id = held.id;
             }
         }
+    }
+
+    private boolean isLiveCueIdentity(String id) {
+        if (id == null) return false;
+        if (active != null && id.equals(active.id)) return true;
+        for (Job job : pendingJobs()) if (id.equals(job.id)) return true;
+        return false;
     }
 
     private void rememberLastSnapshotIdentity(Job job) {
@@ -1030,6 +1061,8 @@ public final class AniSubService extends Service {
     }
     private Job fromTimeline(CueTimeline.Entry e) {
         Job job = new Job(); job.id = e.id; job.text = e.text; job.clean = TextCleaner.clean(e.text);
+        job.callbackId = timelineCallbackIds.get(e.id);
+        if (job.callbackId == null) job.callbackId = job.id;
         job.start = e.start; job.end = e.end; job.session = session; job.revision = revision; job.timeline = true;
         return job;
     }

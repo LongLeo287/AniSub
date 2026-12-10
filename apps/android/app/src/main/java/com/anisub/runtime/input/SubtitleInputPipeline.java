@@ -104,21 +104,28 @@ public final class SubtitleInputPipeline {
     public static final class Outcome {
         public final Decision decision;
         public final Cue cue;
+        /** Internal hardsub cue identity replaced by an equivalent direct softsub, if any. */
+        public final String replacedCueId;
 
-        private Outcome(Decision decision, Cue cue) {
-            this.decision = decision; this.cue = cue;
+        private Outcome(Decision decision, Cue cue, String replacedCueId) {
+            this.decision = decision; this.cue = cue; this.replacedCueId = replacedCueId;
         }
 
-        static Outcome rejected(Decision decision) { return new Outcome(decision, null); }
-        static Outcome accepted(Cue cue) { return new Outcome(Decision.ACCEPT, cue); }
+        static Outcome rejected(Decision decision) { return new Outcome(decision, null, null); }
+        static Outcome accepted(Cue cue) { return accepted(cue, null); }
+        static Outcome accepted(Cue cue, String replacedCueId) {
+            return new Outcome(Decision.ACCEPT, cue, replacedCueId);
+        }
 
         @Override public String toString() {
             return "Outcome{decision=" + decision + ",cue=" + (cue == null ? "null" : cue) + "}";
         }
     }
 
+    private final LinkedHashMap<String, String> hardCueIds = new LinkedHashMap<>();
     private final LinkedHashMap<String, Origin> seen = new LinkedHashMap<String, Origin>(MAX_SEEN, .75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Origin> eldest) {
+            if (size() > MAX_SEEN) hardCueIds.remove(eldest.getKey());
             return size() > MAX_SEEN;
         }
     };
@@ -149,12 +156,14 @@ public final class SubtitleInputPipeline {
         String key = key(Origin.SOFTSUB, sessionId, generation, normalized, startMs);
         Origin previous = seen.get(key);
         if (previous == Origin.SOFTSUB) return Outcome.rejected(Decision.DUPLICATE);
+        String replacedCueId = previous == Origin.HARDSUB ? hardCueIds.get(key) : null;
         // Direct text is authoritative even if an OCR frame arrived first.
         seen.put(key, Origin.SOFTSUB);
+        hardCueIds.remove(key);
         lastSoftText = normalized;
         lastSoftAt = startMs;
         return Outcome.accepted(new Cue(Origin.SOFTSUB, sessionId, cueId, normalized,
-                generation, startMs, endMs, 1f));
+                generation, startMs, endMs, 1f), replacedCueId);
     }
 
     /** Accepts OCR text after the frame producer has already performed OCR. */
@@ -200,6 +209,7 @@ public final class SubtitleInputPipeline {
         lastHardObservedAt = sample.mediaPositionMs;
         long end = Math.min(MAX_MEDIA_MS, sample.mediaPositionMs + HARDSUB_WINDOW_MS);
         String cueId = "ocr-" + sample.mediaPositionMs;
+        hardCueIds.put(key, cueId);
         return Outcome.accepted(new Cue(Origin.HARDSUB, sample.sessionId, cueId, normalized,
                 sample.generation, sample.mediaPositionMs, end, confidence));
     }
@@ -233,7 +243,10 @@ public final class SubtitleInputPipeline {
         if (activeSession == null || lastHardText == null || lastHardAt < 0L) return;
         String oldKey = key(Origin.HARDSUB, activeSession, activeGeneration,
                 lastHardText, lastHardAt);
-        if (seen.get(oldKey) == Origin.HARDSUB) seen.remove(oldKey);
+        if (seen.get(oldKey) == Origin.HARDSUB) {
+            seen.remove(oldKey);
+            hardCueIds.remove(oldKey);
+        }
     }
 
     public synchronized void reset(String sessionId, long generation) {
@@ -247,6 +260,7 @@ public final class SubtitleInputPipeline {
         lastHardAbsentAt = -1L;
         hardEmptyFrames = 0;
         seen.clear();
+        hardCueIds.clear();
     }
 
     private Decision admitGeneration(String sessionId, long generation) {

@@ -97,4 +97,31 @@ public class AniSubServiceSourceTest {
         assertTrue(block.contains("event(\"ERROR\", job, \"MALFORMED\")"));
         assertTrue(block.contains("event(\"ERROR\", job, \"BACKPRESSURE\")"));
     }
+
+    @Test public void softsubKeepsLatestCallbackIdButAliasesAnExistingHardsubIdentity() throws Exception {
+        String source = source();
+        assertTrue(source.contains("outcome.replacedCueId"));
+        assertTrue(source.contains("job.callbackId = job.id"));
+        assertTrue(source.contains("job.id = outcome.replacedCueId"));
+    }
+
+    @Test public void crossSourceAliasIsGuardedByLiveOrAdmittedIdentity() throws Exception {
+        String source = source();
+        assertTrue(source.contains("seen.contains(outcome.replacedCueId)"));
+        assertTrue(source.contains("isLiveCueIdentity(outcome.replacedCueId)"));
+        assertTrue(source.contains("private boolean isLiveCueIdentity(String id)"));
+    }
+
+    @Test public void crossSourceAliasAlsoCoversTimelineBatches() throws Exception {
+        String source = source();
+        assertTrue(source.contains("if (outcome.replacedCueId != null)"));
+        assertTrue(!source.contains("if (!timelineBatch && outcome.replacedCueId != null)"));
+    }
+
+    @Test public void timelinePromotionPreservesAliasedTransportCallbackId() throws Exception {
+        String source = source();
+        assertTrue(source.contains("timelineCallbackIds.put(job.id, job.callbackId)"));
+        assertTrue(source.contains("job.callbackId = timelineCallbackIds.get(e.id)"));
+        assertTrue(source.contains("timelineCallbackIds.clear()"));
+    }
 }

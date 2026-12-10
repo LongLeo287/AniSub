@@ -2221,3 +2221,11 @@ capture, and synchronous setup failures recycle intermediate bitmaps. TDD
 RED/GREEN, full Android JVM tests (487), `lintDebug`, and independent review
 pass. See [Phase 212 evidence](evidence/phase212-hardsub-ocr-lifecycle.md) and
 [Phase 212 task](tasks/ANISUB-PHASE212-2026-12-10.md).
+2026-12-10 Phase 213: unified softsub and hardsub identity across snapshot and
+timeline ingress. Exact dedupe-key mapping prevents a late softsub from being
+paired with the wrong OCR cue; live/admitted guards prevent replay after
+bounded history eviction; timeline promotion preserves the latest transport
+callback ID while using the shared internal identity. TDD RED/GREEN, full
+Android JVM tests (493), `lintDebug`, and independent review pass. See
+[Phase 213 evidence](evidence/phase213-cross-source-dedupe.md) and
+[Phase 213 task](tasks/ANISUB-PHASE213-2026-12-10.md).

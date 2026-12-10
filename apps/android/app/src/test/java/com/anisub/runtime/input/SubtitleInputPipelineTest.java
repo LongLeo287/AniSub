@@ -233,4 +233,38 @@ public class SubtitleInputPipelineTest {
         assertEquals(SubtitleInputPipeline.Decision.ACCEPT, outcome.decision);
         assertEquals(-1L, outcome.cue.endMs);
     }
+
+    @Test public void softSubAfterHardsubReturnsTheExistingInternalCueIdentity() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 500, 1280, 720);
+        SubtitleInputPipeline.FrameSample frame = new SubtitleInputPipeline.FrameSample(
+                "episode", 3L, 10_000L, 1280, 720, 100,
+                roi, true, true);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(frame, "same line", .95f).decision);
+
+        SubtitleInputPipeline.Outcome soft = pipeline.softSub(
+                "episode", 3L, "soft-1", "same line", 10_200L, 11_500L);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT, soft.decision);
+        assertEquals("ocr-10000", soft.replacedCueId);
+        assertEquals("soft-1", soft.cue.cueId);
+    }
+
+    @Test public void lateSoftSubUsesTheMatchingHardsubIdentityNotTheLatestOne() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 500, 1280, 720);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "episode", 3L, 10_000L, 1280, 720, 100, roi, true, true),
+                        "line A", .95f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "episode", 3L, 12_000L, 1280, 720, 100, roi, true, true),
+                        "line B", .95f).decision);
+
+        SubtitleInputPipeline.Outcome soft = pipeline.softSub(
+                "episode", 3L, "soft-A", "line A", 10_200L, 11_500L);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT, soft.decision);
+        assertEquals("ocr-10000", soft.replacedCueId);
+    }
 }
