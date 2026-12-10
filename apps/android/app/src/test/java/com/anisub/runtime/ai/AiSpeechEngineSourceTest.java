@@ -46,6 +46,17 @@ public class AiSpeechEngineSourceTest {
         assertTrue("compatibility gate must precede native preparation", gate >= 0 && gate < prepare && gate < construct);
     }
 
+    @Test public void nativeVoiceLoadAndSmokeUseTheCatalogSampleRateContract() throws Exception {
+        String source = new String(Files.readAllBytes(Paths.get(
+                "src/main/java/com/anisub/runtime/ai/AiSpeechEngine.java")), StandardCharsets.UTF_8);
+        assertTrue("normal load must pass the declared sample rate",
+                source.contains("v.speakerId, selectedSettings, pack.sampleRate"));
+        int smoke = source.indexOf("public String smokeTest");
+        assertTrue("smoke must pass the declared sample rate",
+                smoke >= 0 && source.substring(smoke).contains("pack.voices.get(0).speakerId")
+                        && source.substring(smoke).contains("pack.sampleRate"));
+    }
+
     @Test public void smokeCompatibilityGateRunsBeforeNativeModelPreparation() throws Exception {
         String source = new String(Files.readAllBytes(Paths.get(
                 "src/main/java/com/anisub/runtime/ai/AiSpeechEngine.java")), StandardCharsets.UTF_8);

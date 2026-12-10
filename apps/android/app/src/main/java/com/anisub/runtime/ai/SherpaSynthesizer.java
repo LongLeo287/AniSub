@@ -27,9 +27,15 @@ public final class SherpaSynthesizer implements NarrationPipeline.Synthesizer {
      * @param threads inference threads (P650 has 4 cores; 2 leaves room for video decode)
      */
     public SherpaSynthesizer(File modelFile, File tokensFile, File espeakDataDir, int threads, int speakerId) {
-        this(modelFile,tokensFile,espeakDataDir,threads,speakerId,new AniSubPrefs.Snapshot(1,0,100,0,"normal","normal"));
+        this(modelFile,tokensFile,espeakDataDir,threads,speakerId,
+                new AniSubPrefs.Snapshot(1,0,100,0,"normal","normal"), -1);
     }
     public SherpaSynthesizer(File modelFile, File tokensFile, File espeakDataDir, int threads, int speakerId, AniSubPrefs.Snapshot settings) {
+        this(modelFile, tokensFile, espeakDataDir, threads, speakerId, settings, -1);
+    }
+    /** Builds only when the native model agrees with its verified catalog descriptor. */
+    public SherpaSynthesizer(File modelFile, File tokensFile, File espeakDataDir, int threads,
+                             int speakerId, AniSubPrefs.Snapshot settings, int expectedSampleRate) {
         this.settings=settings;
         try { VoiceTokens.verify(tokensFile); }
         catch(java.io.IOException invalid){throw new IllegalArgumentException("MODEL_TOKEN_FORMAT",invalid);}
@@ -47,6 +53,10 @@ public final class SherpaSynthesizer implements NarrationPipeline.Synthesizer {
         config.silenceScale="short".equals(settings.gap)?.1f:"long".equals(settings.gap)?.4f:.2f;
         tts = new OfflineTts(config);
         sampleRate = tts.getSampleRate();
+        if (expectedSampleRate > 0 && sampleRate != expectedSampleRate) {
+            tts.release();
+            throw new IllegalArgumentException("MODEL_INCOMPATIBLE");
+        }
         speakers = Math.max(1, tts.getNumSpeakers());
         try { setSpeaker(speakerId); }
         catch (RuntimeException invalid) { tts.release(); throw invalid; }

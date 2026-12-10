@@ -2282,3 +2282,11 @@ coverage, TVB-era voice style, real AniBox timing, physical-device acoustics,
 and signed-release gates remain NOT VERIFIED. See [Phase 219 evidence]
 (evidence/phase219-deterministic-default-voice.md) and [Phase 219 task]
 (tasks/ANISUB-PHASE219-2026-12-10.md).
+2026-12-10 Phase 220: enforced the catalog/native voice sample-rate contract
+ during normal load and candidate smoke. A mismatch releases the native handle,
+ returns `MODEL_INCOMPATIBLE`, and cannot promote a pack READY. TDD RED/GREEN,
+ full Android JVM tests (506), `lintDebug`, and independent review pass.
+ Pronunciation quality, realtime factor, real AniBox timing, physical-device
+ behavior, and signed-release gates remain NOT VERIFIED. See [Phase 220
+ evidence](evidence/phase220-sample-rate-compatibility.md) and [Phase 220 task]
+(tasks/ANISUB-PHASE220-2026-12-10.md).

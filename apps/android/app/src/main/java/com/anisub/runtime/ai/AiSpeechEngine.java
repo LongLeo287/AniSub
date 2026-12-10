@@ -146,7 +146,8 @@ public final class AiSpeechEngine {
                 VoiceCatalog.Voice v = pack.voice(selectedVoice);
                 if (v == null) throw new IllegalStateException("VOICE_MISSING");
                 resolvedVoiceId = resolvedVoiceId(selectedVoice, v);
-                s = new SherpaSynthesizer(new File(dir, pack.model), new File(dir, pack.tokens), espeak, threads, v.speakerId, selectedSettings);
+                s = new SherpaSynthesizer(new File(dir, pack.model), new File(dir, pack.tokens), espeak, threads,
+                        v.speakerId, selectedSettings, pack.sampleRate);
                 float[] warmup = s.synthesize(warmUpText(pack.language), 1f, loadCancelled::get); // warm-up so the first cue is not cold
                 if (!warmupAccepted(warmup)) throw new java.io.IOException("WARMUP_FAILED");
                 if (loadCancelled.get()) throw new java.io.IOException("LOAD_CANCELLED");
@@ -253,7 +254,8 @@ public final class AiSpeechEngine {
                         pin.version().manifest(), Build.VERSION.SDK_INT, abi, pack.engine, 1);
                 if (!compatibility.compatible()) throw new IllegalStateException("MODEL_INCOMPATIBLE");
                 File espeak=EspeakData.prepare(espeakRoot,dir,pack);
-                s=new SherpaSynthesizer(new File(dir,pack.model),new File(dir,pack.tokens),espeak,1,pack.voices.get(0).speakerId);
+                s=new SherpaSynthesizer(new File(dir,pack.model),new File(dir,pack.tokens),espeak,1,
+                        pack.voices.get(0).speakerId, new AniSubPrefs.Snapshot(1,0,100,0,"normal","normal"), pack.sampleRate);
                 for(VoiceCatalog.Voice voice:pack.voices){
                     if (cancelled.get()) return;
                     s.setSpeaker(voice.speakerId);
