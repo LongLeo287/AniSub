@@ -112,6 +112,7 @@ public final class AniSubService extends Service {
     private double speed = 1;
     private float userRate = 1f;
     private boolean playing;
+    private volatile MediaProjectionSubtitleProducer.FrameContext captureContext;
     /** One bounded ingress for direct softsub and consented hardsub OCR. */
     private final SubtitleInputPipeline inputPipeline = new SubtitleInputPipeline();
     private MediaProjectionSubtitleProducer hardCapture;
@@ -236,12 +237,12 @@ public final class AniSubService extends Service {
         if (!com.anisub.runtime.input.ProjectionCapturePolicy.validDisplay(width, height)) {
             projection.stop(); stopHardSubtitleForeground(); return;
         }
+        publishCaptureContext();
         final MediaProjectionSubtitleProducer capture = new MediaProjectionSubtitleProducer(inputPipeline);
         hardCapture = capture;
         boolean started = capture.start(projection, width, height,
                 ProjectionCaptureConfig.defaultRoi(width, height),
-                () -> session == null ? null : new MediaProjectionSubtitleProducer.FrameContext(
-                        session, revision, mediaNow(), playing),
+                () -> captureContext,
                 new MediaProjectionSubtitleProducer.Listener() {
                     public void onCue(SubtitleInputPipeline.Outcome outcome) {
                         handler.post(() -> acceptHardSubtitle(capture, outcome));
@@ -588,7 +589,14 @@ public final class AniSubService extends Service {
             drain();
         } catch (JSONException | BadParcelableException | ClassCastException e) {
             error("MALFORMED", null);
-        }
+        } finally { publishCaptureContext(); }
+    }
+
+    private void publishCaptureContext() {
+        String currentSession = session;
+        captureContext = currentSession == null ? null
+                : new MediaProjectionSubtitleProducer.FrameContext(
+                        currentSession, revision, position, anchor, speed, playing);
     }
 
     /**

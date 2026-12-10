@@ -2245,3 +2245,11 @@ occurrence remains admissible. TDD RED/GREEN, full Android JVM tests (496),
 `lintDebug`, and independent review pass. See [Phase 215 evidence]
 (evidence/phase215-stale-softsub-after-hardsub.md) and [Phase 215 task]
 (tasks/ANISUB-PHASE215-2026-12-10.md).
+2026-12-10 Phase 216: made hardsub capture context coherent across the service
+and projection thread. The immutable snapshot carries session/revision,
+position, monotonic anchor, speed and playing state; OCR positions advance
+during uninterrupted playback, and the projection thread no longer resets the
+shared subtitle pipeline. TDD RED/GREEN, full Android JVM tests (499),
+`lintDebug`, and independent review pass. See [Phase 216 evidence]
+(evidence/phase216-coherent-capture-context.md) and [Phase 216 task]
+(tasks/ANISUB-PHASE216-2026-12-10.md).

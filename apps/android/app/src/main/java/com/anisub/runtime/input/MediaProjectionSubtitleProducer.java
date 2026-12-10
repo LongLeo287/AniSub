@@ -30,14 +30,33 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
         public final String sessionId;
         public final long generation;
         public final long mediaPositionMs;
+        public final long anchorElapsedMs;
+        public final double speed;
         public final boolean playing;
 
         public FrameContext(String sessionId, long generation, long mediaPositionMs,
                             boolean playing) {
+            this(sessionId, generation, mediaPositionMs, SystemClock.elapsedRealtime(),
+                    playing ? 1.0 : 0.0, playing);
+        }
+
+        public FrameContext(String sessionId, long generation, long mediaPositionMs,
+                            long anchorElapsedMs, double speed, boolean playing) {
             this.sessionId = sessionId;
             this.generation = generation;
             this.mediaPositionMs = mediaPositionMs;
+            this.anchorElapsedMs = anchorElapsedMs;
+            this.speed = speed;
             this.playing = playing;
+        }
+
+        public long mediaPositionAt(long elapsedMs) {
+            if (!playing || elapsedMs <= anchorElapsedMs || speed <= 0.0
+                    || Double.isNaN(speed) || Double.isInfinite(speed)) return mediaPositionMs;
+            double delta = (elapsedMs - anchorElapsedMs) * speed;
+            long remaining = Long.MAX_VALUE - mediaPositionMs;
+            if (delta >= remaining) return Long.MAX_VALUE;
+            return mediaPositionMs + (long) delta;
         }
     }
 
@@ -126,12 +145,12 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
             FrameContext context = contextProvider.current();
             if (context == null || !context.playing || context.sessionId == null) return;
             long now = SystemClock.elapsedRealtime();
+            long mediaPositionMs = context.mediaPositionAt(now);
             if (clock == null || !clock.session().equals(context.sessionId)
                     || clock.generation() != context.generation) {
                 clock = new ProjectionCaptureClock(context.sessionId, context.generation);
-                pipeline.reset(context.sessionId, context.generation);
             }
-            if (clock.admit(context.generation, context.mediaPositionMs, now)
+            if (clock.admit(context.generation, mediaPositionMs, now)
                     != ProjectionCaptureClock.Decision.ACCEPT) return;
             long ocrToken = coordinator.beginOcr();
             if (ocrToken == 0L) return;
@@ -139,7 +158,7 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
             if (bitmap == null) { coordinator.finishOcr(); return; }
             int bytes = bitmap.getRowBytes() * bitmap.getHeight();
             SubtitleInputPipeline.FrameSample sample = new SubtitleInputPipeline.FrameSample(
-                    context.sessionId, context.generation, context.mediaPositionMs,
+                    context.sessionId, context.generation, mediaPositionMs,
                     bitmap.getWidth(), bitmap.getHeight(), bytes, roi, true, true);
             final Bitmap frame = bitmap;
             bitmap = null;

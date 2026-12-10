@@ -131,4 +131,11 @@ public class AniSubServiceSourceTest {
         assertTrue(source.contains("restartInputEpoch(pos)"));
         assertTrue(source.contains("private void restartInputEpoch(long positionMs)"));
     }
+
+    @Test public void hardsubCaptureUsesAnImmutablePublishedContextSnapshot() throws Exception {
+        String source = source();
+        assertTrue(source.contains("volatile MediaProjectionSubtitleProducer.FrameContext captureContext"));
+        assertTrue(source.contains("() -> captureContext"));
+        assertTrue(source.contains("finally { publishCaptureContext(); }"));
+    }
 }

@@ -1,5 +1,6 @@
 package com.anisub.runtime;
 
+import com.anisub.runtime.input.MediaProjectionSubtitleProducer;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -8,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class HardSubtitleCaptureSourceTest {
@@ -136,5 +138,22 @@ public class HardSubtitleCaptureSourceTest {
 
     @Test public void ocrRoiIsOpaqueBeforeMlKitReadsProjectionPixels() throws Exception {
         assertTrue(ocrSource().contains("ocrCrop.setHasAlpha(false)"));
+    }
+
+    @Test public void projectionThreadCannotResetSharedPipelineForAStaleContext() throws Exception {
+        assertFalse(producerSource().contains("pipeline.reset(context.sessionId, context.generation)"));
+    }
+
+    @Test public void playingCaptureContextAdvancesPositionFromItsMonotonicAnchor() {
+        MediaProjectionSubtitleProducer.FrameContext playing =
+                new MediaProjectionSubtitleProducer.FrameContext(
+                        "session", 2L, 1_000L, 5_000L, 2.0, true);
+        assertEquals(1_000L, playing.mediaPositionAt(5_000L));
+        assertEquals(1_200L, playing.mediaPositionAt(5_100L));
+
+        MediaProjectionSubtitleProducer.FrameContext paused =
+                new MediaProjectionSubtitleProducer.FrameContext(
+                        "session", 2L, 1_000L, 5_000L, 2.0, false);
+        assertEquals(1_000L, paused.mediaPositionAt(5_100L));
     }
 }
