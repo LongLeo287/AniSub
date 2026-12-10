@@ -78,6 +78,36 @@ public class VoicePackManagerTest {
         void serve(Map<String, byte[]> m) { for (Map.Entry<String, byte[]> e : m.entrySet()) served.put(e.getKey().replace('/', '.'), e.getValue()); }
     }
 
+    static final class BlockingDeletes implements ModelStore.FileOps {
+        final ModelStore.FileOps delegate = new ModelStore.LocalFileOps();
+        final CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        volatile boolean blockVersions;
+        @Override public void rename(File source, File destination) throws IOException { delegate.rename(source, destination); }
+        @Override public void sync(FileOutputStream stream) throws IOException { delegate.sync(stream); }
+        @Override public void delete(File file) throws IOException {
+            if (blockVersions && file.getPath().contains(File.separator + "versions" + File.separator)) {
+                entered.countDown();
+                try { release.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("interrupted", e); }
+            }
+            delegate.delete(file);
+        }
+        @Override public long usableSpace(File root) { return delegate.usableSpace(root); }
+    }
+
+    static final class FailingStoreFileOps implements ModelStore.FileOps {
+        final ModelStore.FileOps delegate = new ModelStore.LocalFileOps();
+        volatile boolean denyPersistence;
+        @Override public void rename(File source, File destination) throws IOException { delegate.rename(source, destination); }
+        @Override public void sync(FileOutputStream stream) throws IOException { delegate.sync(stream); }
+        @Override public void delete(File file) throws IOException {
+            delegate.delete(file);
+        }
+        @Override public long usableSpace(File root) {
+            return denyPersistence ? 0 : delegate.usableSpace(root);
+        }
+    }
+
     final FakeHttp http = new FakeHttp();
     final BlockingQueue<VoicePackManager.Status> statuses = new LinkedBlockingQueue<>();
     File root;
@@ -139,6 +169,41 @@ public class VoicePackManagerTest {
         assertEquals(VoicePackManager.State.NONE, m.status().state);
     }
 
+    @Test public void incompatibleRuntimeIsRejectedBeforeNetworkOrStoreMutation() throws Exception {
+        root = temp.newFolder("compatibility-admission").getCanonicalFile();
+        store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(),
+                System::currentTimeMillis, p -> { });
+        VoicePackManager m = new VoicePackManager(store, VoiceCatalog.parse(catalogJson("1", files)),
+                "vi-test", new HttpFetcher(http), null, statuses::add, pack -> false);
+
+        assertFalse(m.download(true));
+        assertTrue("incompatible packs must not touch the network", http.requests.isEmpty());
+        assertTrue("incompatible packs must not create registry entries", store.registry().versions().isEmpty());
+        assertEquals(VoicePackManager.State.ERROR, m.status().state);
+        assertEquals(VoicePackManager.E_INCOMPATIBLE, m.status().error);
+        assertFalse(m.busy());
+    }
+
+    @Test public void incompatibleUpdateKeepsThePreviouslyInstalledPackUsable() throws Exception {
+        http.serve(files);
+        VoicePackManager first = manager(catalogJson("1", files), null);
+        assertTrue(first.download(true));
+        assertEquals(VoicePackManager.State.READY, settle(first).state);
+
+        VoicePackManager update = new VoicePackManager(store, VoiceCatalog.parse(catalogJson("2", files)),
+                "vi-test", new HttpFetcher(http), null, statuses::add, pack -> false);
+        assertFalse(update.download(true));
+        VoicePackManager.Status status = update.status();
+        assertEquals(VoicePackManager.State.READY, status.state);
+        assertEquals("1", status.installedVersion);
+        assertTrue(status.updateAvailable);
+        assertEquals(VoicePackManager.E_INCOMPATIBLE, status.error);
+        try (LoadLease lease = update.acquire()) {
+            assertEquals("1", lease.version().manifest().version);
+        }
+        assertEquals(1, store.registry().versions().size());
+    }
+
     @Test public void downloadVerifiesInstallsAndReverifiesBeforeLoad() throws Exception {
         http.serve(files);
         List<File> smoked = new ArrayList<>();
@@ -158,6 +223,49 @@ public class VoicePackManagerTest {
         try { m.acquire().close(); fail("corrupted pack must not load"); }
         catch (ModelStore.StoreException e) { assertEquals("MODEL_CORRUPT", e.error().name()); }
         assertNotEquals(VoicePackManager.State.READY, m.status().state);
+    }
+
+    @Test public void cancelAfterInstallDeleteFailureQuarantinesCandidate() throws Exception {
+        root = temp.newFolder("cancel-after-install").getCanonicalFile();
+        FailingStoreFileOps fs = new FailingStoreFileOps();
+        store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(),
+                System::currentTimeMillis, p -> { }, fs);
+        http.serve(files);
+        final VoicePackManager[] holder = new VoicePackManager[1];
+        holder[0] = new VoicePackManager(store, VoiceCatalog.parse(catalogJson("1", files)), http,
+                (dir, pack) -> {
+                    fs.denyPersistence = true;
+                    holder[0].cancel();
+                    return null;
+                }, statuses::add);
+        assertTrue(holder[0].download(true));
+        VoicePackManager.Status status = settle(holder[0]);
+        assertEquals("a cancelled, untested candidate must not become usable", VoicePackManager.State.NONE,
+                status.state);
+        assertNull(holder[0].installed());
+        assertEquals(ModelVersion.State.CORRUPT, store.registry().find("vi-test", "1").state());
+    }
+
+    @Test public void normalAcquireRejectsCandidateWhileSmokeRuns() throws Exception {
+        http.serve(files);
+        CountDownLatch smokeEntered = new CountDownLatch(1), releaseSmoke = new CountDownLatch(1);
+        VoicePackManager m = manager(catalogJson("1", files), (dir, pack) -> {
+            smokeEntered.countDown();
+            try { releaseSmoke.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return VoicePackManager.E_CANCELLED; }
+            return null;
+        });
+        assertTrue(m.download(true));
+        assertTrue("candidate must reach the smoke boundary", smokeEntered.await(5, TimeUnit.SECONDS));
+        try {
+            m.acquire();
+            fail("normal acquisition must not load an unverified candidate");
+        } catch (IOException expected) {
+            assertEquals("VOICE_PACK_BUSY", expected.getMessage());
+        } finally {
+            releaseSmoke.countDown();
+        }
+        assertEquals(VoicePackManager.State.READY, settle(m).state);
     }
 
     @Test public void progressIsPublishedDuringDownload() throws Exception {
@@ -234,9 +342,32 @@ public class VoicePackManagerTest {
         VoicePackManager restarted = manager(catalogJson("2", v2), null);
         assertEquals(2, store.registry().versions().size());
         try (LoadLease lease = restarted.acquire()) { store.markReady(lease); }
+        assertEquals("v2 should become current known-good", "2", store.registry().lastKnownGood("vi-test").manifest().version);
+        assertEquals("v1 should be persisted as rollback", "1", store.registry().rollbackCandidate("vi-test").manifest().version);
         manager(catalogJson("2", v2), null);
         assertEquals("2", store.registry().lastKnownGood("vi-test").manifest().version);
-        assertEquals(1, store.registry().versions().size());
+        assertEquals("current plus one explicit rollback candidate", 2, store.registry().versions().size());
+    }
+
+    @Test public void readyUpdateRetainsOnePersistedRollbackVersion() throws Exception {
+        http.serve(files);
+        VoicePackManager first = manager(catalogJson("1", files), null);
+        first.download(true); assertEquals(VoicePackManager.State.READY, settle(first).state);
+        try (LoadLease lease = first.acquire()) { first.markReady(lease); }
+
+        Map<String, byte[]> v2 = new LinkedHashMap<>(files);
+        v2.put("model.onnx", bytes(1_500_000, 9)); http.serve(v2);
+        final VoicePackManager[] next = new VoicePackManager[1];
+        next[0] = manager(catalogJson("2", v2), (dir, pack) -> {
+            try (LoadLease lease = next[0].acquireForSmoke(dir)) { next[0].markReady(lease); return null; }
+            catch (IOException ex) { return "ROLLBACK_TEST_FAILED"; }
+        });
+        next[0].download(true);
+        assertEquals(VoicePackManager.State.READY, settle(next[0]).state);
+
+        assertEquals("2", next[0].installed().manifest().version);
+        assertEquals("1", store.registry().rollbackCandidate("vi-test").manifest().version);
+        assertEquals("one active version plus one rollback candidate", 2, store.registry().versions().size());
     }
 
     @Test public void hashMismatchIsRejectedAndNothingInstalled() throws Exception {
@@ -302,6 +433,49 @@ public class VoicePackManagerTest {
         assertTrue(store.orphanStages().isEmpty());
     }
 
+    @Test public void shutdownRejectsNewDownloadWithoutEnteringBusyState() throws Exception {
+        VoicePackManager m = manager(catalogJson("1", files), null);
+        m.shutdown();
+        m.shutdown();
+        assertFalse(m.download(true));
+        assertFalse(m.busy());
+        assertEquals(VoicePackManager.State.NONE, m.status().state);
+    }
+
+    @Test public void shutdownSuppressesLateWorkerNotifications() throws Exception {
+        http.serve(files);
+        http.slow = new CountDownLatch(1);
+        VoicePackManager m = manager(catalogJson("1", files), null);
+        m.download(true);
+        Thread.sleep(100);
+        m.shutdown();
+        int notificationsAfterShutdown = statuses.size();
+        http.slow.countDown();
+        long deadline = System.currentTimeMillis() + 2000;
+        while (m.busy() && System.currentTimeMillis() < deadline) Thread.sleep(10);
+        assertFalse(m.busy());
+        assertEquals(notificationsAfterShutdown, statuses.size());
+        assertEquals(VoicePackManager.State.NONE, m.status().state);
+    }
+
+    @Test public void shutdownDuringSubmissionDoesNotRestoreReadyState() throws Exception {
+        http.serve(files);
+        VoicePackManager initial = manager(catalogJson("1", files), null);
+        initial.download(true);
+        assertEquals(VoicePackManager.State.READY, settle(initial).state);
+        initial.shutdown();
+
+        final VoicePackManager[] holder = new VoicePackManager[1];
+        VoicePackManager raced = new VoicePackManager(store, VoiceCatalog.parse(catalogJson("1", files)),
+                http, null, status -> {
+                    if (status.state == VoicePackManager.State.DOWNLOADING) holder[0].shutdown();
+                });
+        holder[0] = raced;
+        assertFalse(raced.download(true));
+        assertFalse(raced.busy());
+        assertEquals(VoicePackManager.State.NONE, raced.status().state);
+    }
+
     @Test public void failedUpdateKeepsPreviousVersionUsable() throws Exception {
         http.serve(files);
         VoicePackManager m = manager(catalogJson("1", files), null);
@@ -336,6 +510,47 @@ public class VoicePackManagerTest {
         assertTrue(store.registry().versions().isEmpty());
     }
 
+    @Test public void nativeSmokeCrashQuarantinesCandidateAcrossRestart() throws Exception {
+        http.serve(files);
+        VoicePackManager first = manager(catalogJson("1", files), null);
+        first.download(true);
+        assertEquals(VoicePackManager.State.READY, settle(first).state);
+        try (LoadLease lease = first.acquire()) { first.markReady(lease); }
+
+        Map<String, byte[]> v2 = new LinkedHashMap<>(files);
+        v2.put("model.onnx", bytes(1_500_000, 9));
+        http.serve(v2);
+        VoicePackManager failing = manager(catalogJson("2", v2), (dir, pack) -> {
+            throw new IllegalStateException("native smoke crashed");
+        });
+        failing.download(true);
+        VoicePackManager.Status failed = settle(failing);
+        assertEquals(VoicePackManager.State.READY, failed.state);
+        assertEquals("1", failed.installedVersion);
+        assertEquals(VoicePackManager.E_STORAGE, failed.error);
+        assertEquals(ModelVersion.State.CORRUPT,
+                store.registry().find("vi-test", "2").state());
+
+        VoicePackManager restarted = manager(catalogJson("2", v2), null);
+        assertEquals("failed smoke candidate must not be selected after restart", "1",
+                restarted.status().installedVersion);
+        assertTrue(restarted.status().updateAvailable);
+        assertEquals(ModelVersion.State.CORRUPT,
+                store.registry().find("vi-test", "2").state());
+    }
+
+    @Test public void smokeTimeoutQuarantinesPackUntilNativeLeaseIsGone() throws Exception {
+        http.serve(files);
+        VoicePackManager m = manager(catalogJson("1", files), (dir, pack) -> VoicePackManager.E_SMOKE_TIMEOUT);
+        m.download(true);
+        VoicePackManager.Status s = settle(m);
+        assertEquals(VoicePackManager.State.ERROR, s.state);
+        assertEquals(VoicePackManager.E_INCOMPATIBLE, s.error);
+        assertTrue("timed-out smoke must not delete a possibly leased directory", store.registry().versions().size() == 1);
+        assertEquals(ModelVersion.State.CORRUPT, store.registry().versions().get(0).state());
+        assertNull("quarantined version is not loadable", m.installed());
+    }
+
     @Test public void deleteRespectsActiveLease() throws Exception {
         http.serve(files);
         VoicePackManager m = manager(catalogJson("1", files), null);
@@ -345,6 +560,30 @@ public class VoicePackManagerTest {
         lease.close();
         assertNull(m.delete());
         assertEquals(VoicePackManager.State.NONE, m.status().state);
+    }
+
+    @Test public void downloadIsRejectedWhileDeleteOwnsTheMutationWindow() throws Exception {
+        root = temp.newFolder().getCanonicalFile();
+        BlockingDeletes fs = new BlockingDeletes();
+        store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(),
+                System::currentTimeMillis, p -> { }, fs);
+        http.serve(files);
+        VoicePackManager m = new VoicePackManager(store, VoiceCatalog.parse(catalogJson("1", files)),
+                http, null, statuses::add);
+        m.download(true);
+        assertEquals(VoicePackManager.State.READY, settle(m).state);
+        fs.blockVersions = true;
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        Future<String> deleted = caller.submit(m::delete);
+        assertTrue("delete must reach payload removal", fs.entered.await(2, TimeUnit.SECONDS));
+        try {
+            assertFalse("download must not enter while delete owns the mutation window", m.download(true));
+        } finally {
+            fs.release.countDown();
+            assertNull(deleted.get(5, TimeUnit.SECONDS));
+            caller.shutdownNow();
+            m.shutdown();
+        }
     }
 
     @Test public void crashDuringDownloadRecoversOnRestart() throws Exception {

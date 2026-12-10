@@ -35,6 +35,7 @@ public final class ModelStore {
     private final FileOps fs;
     private Map<ModelVersion.Identity, ModelVersion> versions = new LinkedHashMap<>();
     private Map<String, ModelVersion.Identity> good = new LinkedHashMap<>();
+    private Map<String, ModelVersion.Identity> rollback = new LinkedHashMap<>();
     private final Map<ModelVersion.Identity, Integer> leases = new HashMap<>();
     private final Map<ModelVersion.Identity, Long> idleSince = new HashMap<>();
     private long generation;
@@ -45,18 +46,103 @@ public final class ModelStore {
     }
     public ModelStore(File root, StorageBudget budget, IntegrityVerifier verifier, Clock clock, Faults faults, FileOps fs) throws IOException {
         if (root == null || budget == null || verifier == null || clock == null || faults == null || fs == null) throw new IllegalArgumentException("store ports");
-        this.root = root.getAbsoluteFile(); this.budget = budget; this.verifier = verifier; this.clock = clock; this.faults = faults; this.fs = fs;
-        if (!this.root.equals(this.root.getCanonicalFile())) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+        // Normalize aliases in the parent (for example a Windows 8.3 temp path), but reject a
+        // root that is itself redirected. Otherwise canonicalizing first would turn a junction
+        // or symlink into the new trust boundary and hide an escape from the caller's directory.
+        try {
+            File absolute = root.getAbsoluteFile();
+            File parent = absolute.getParentFile();
+            File normalized = parent == null
+                    ? absolute
+                    : new File(parent.getCanonicalFile(), absolute.getName()).getAbsoluteFile();
+            File canonical = normalized.getCanonicalFile();
+            if (normalized.isDirectory()) {
+                File real = realPathIfSupported(normalized);
+                if (real != null && !canonical.equals(real)) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+            }
+            if (!normalized.equals(canonical)) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+            this.root = canonical;
+        } catch (StoreException ex) { throw ex;
+        } catch (IOException ex) { throw new StoreException(RuntimeError.MODEL_CORRUPT); }
+        this.budget = budget; this.verifier = verifier; this.clock = clock; this.faults = faults; this.fs = fs;
         mkdir(this.root); staging = new File(this.root, "staging"); versionsDir = new File(this.root, "versions"); mkdir(staging); mkdir(versionsDir);
         Snapshot a = readSnapshot(new File(this.root, "registry.0")), b = readSnapshot(new File(this.root, "registry.1"));
         Snapshot latest = a == null ? b : b == null || a.generation >= b.generation ? a : b;
+        RollbackSnapshot sidecar = readRollback(new File(this.root, "rollback.0"));
+        RollbackSnapshot otherSidecar = readRollback(new File(this.root, "rollback.1"));
+        RollbackSnapshot selected = latest == null ? null : matchingRollback(latest.generation, sidecar, otherSidecar);
+        Snapshot staged = readSnapshot(new File(this.root, "registry.tmp"));
+        if (staged != null && (latest == null || staged.generation > latest.generation)
+                && containsNewCorruption(staged, latest)) {
+            RollbackSnapshot stagedRollback = matchingRollback(staged.generation, sidecar, otherSidecar);
+            if (stagedRollback == null) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+            promoteRecoveredSnapshot(staged);
+            latest = staged;
+            selected = stagedRollback;
+        }
         if (latest == null && (new File(this.root, "registry.0").exists() || new File(this.root, "registry.1").exists())) throw new StoreException(RuntimeError.MODEL_CORRUPT);
-        if (latest != null) { generation = latest.generation; versions = latest.versions; good = latest.good; }
+        if (latest != null) {
+            generation = latest.generation; versions = latest.versions; good = latest.good;
+            rollback = selected == null ? new LinkedHashMap<>() : validRollback(selected.entries, versions, good);
+        }
         // READY is process-local residency: persisted entries always restart INSTALLED (or CORRUPT).
         // Only exact-owned unregistered staging is automatically reclaimed. Failed cleanup
         // remains discoverable for explicit retry; promoted versions always need host action.
         for (File orphan : orphanStages()) if (orphan.getParentFile().equals(staging)) {
             try { reclaimOrphan(orphan); } catch (IOException ignored) { /* Retain marker for a safe retry. */ }
+        }
+    }
+
+    /** Finish a valid staged quarantine before exposing it to later transactions. */
+    private void promoteRecoveredSnapshot(Snapshot staged) throws IOException {
+        File temporary = new File(root, "registry.tmp");
+        File target = new File(root, "registry." + (staged.generation % 2));
+        safe(temporary); safe(target);
+        fs.delete(target);
+        fs.rename(temporary, target);
+    }
+
+    /** Reconcile a quarantine left staged by a failed transaction before reusing the temp slot. */
+    private void recoverStagedQuarantine() throws IOException {
+        Snapshot first = readSnapshot(new File(root, "registry.0"));
+        Snapshot second = readSnapshot(new File(root, "registry.1"));
+        Snapshot committed = first == null ? second : second == null || first.generation >= second.generation ? first : second;
+        Snapshot staged = readSnapshot(new File(root, "registry.tmp"));
+        if (staged == null || staged.generation <= generation
+                || (committed != null && staged.generation <= committed.generation)
+                || !containsNewCorruption(staged, committed)) return;
+
+        RollbackSnapshot sidecar = readRollback(new File(root, "rollback.0"));
+        RollbackSnapshot otherSidecar = readRollback(new File(root, "rollback.1"));
+        RollbackSnapshot stagedRollback = matchingRollback(staged.generation, sidecar, otherSidecar);
+        if (stagedRollback == null) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+
+        // Validate everything before deleting the target. A promotion failure therefore leaves
+        // registry.tmp intact for retry and cannot expose the older non-corrupt snapshot.
+        promoteRecoveredSnapshot(staged);
+        generation = staged.generation;
+        versions = staged.versions;
+        good = staged.good;
+        rollback = validRollback(stagedRollback.entries, versions, good);
+    }
+
+    /** Detects Windows junctions on JVM/API levels that expose NIO without raising the minSdk. */
+    private static File realPathIfSupported(File file) throws IOException {
+        try {
+            Object path = File.class.getMethod("toPath").invoke(file);
+            Class<?> pathType = Class.forName("java.nio.file.Path");
+            Class<?> linkOption = Class.forName("java.nio.file.LinkOption");
+            Object options = java.lang.reflect.Array.newInstance(linkOption, 0);
+            Object real = pathType.getMethod("toRealPath", options.getClass()).invoke(path, options);
+            return new File(real.toString()).getCanonicalFile();
+        } catch (ClassNotFoundException | NoSuchMethodException ex) {
+            return null;
+        } catch (java.lang.reflect.InvocationTargetException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof IOException) throw (IOException) cause;
+            throw new IOException("real path inspection failed", cause);
+        } catch (IllegalAccessException ex) {
+            throw new IOException("real path inspection unavailable", ex);
         }
     }
     public synchronized File createStage() throws IOException {
@@ -69,6 +155,7 @@ public final class ModelStore {
     }
     public synchronized ModelVersion install(File stage, ModelManifest manifest) throws IOException {
         if (manifest == null || !owned(stage, staging) || !verifier.verify(stage, manifest).isValid()) throw new StoreException(RuntimeError.MODEL_CORRUPT);
+        recoverStagedQuarantine();
         ModelVersion.Identity id = new ModelVersion.Identity(manifest.id, manifest.version);
         if (versions.containsKey(id)) throw new StoreException(RuntimeError.MODEL_IN_USE);
         if (versions.size() >= ModelRegistry.MAX_VERSIONS) throw new StoreException(RuntimeError.BACKPRESSURE);
@@ -78,9 +165,10 @@ public final class ModelStore {
         ModelVersion version = new ModelVersion(manifest, destination, ModelVersion.State.INSTALLED);
         Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions); next.put(id, version);
         byte[] snapshot = snapshotBytes(next, good);
+        byte[] rollbackSnapshot = rollbackBytes(generation + 1, rollback);
         // Reserve both peak (old slots + new owner + temp snapshot) and committed footprint
         // before moving a usable candidate or creating transaction metadata.
-        admitSnapshot(snapshot, ownerContents(destination).length, ownerFile(stage).length());
+        admitSnapshot(snapshot, ownerContents(destination).length, ownerFile(stage).length(), rollbackSnapshot.length + 40L, false);
         // Persist each verified payload before its directory becomes a committed registry reference.
         for (ModelManifest.Asset asset : manifest.assets) {
             File file = new File(stage, asset.path); safe(file);
@@ -89,12 +177,13 @@ public final class ModelStore {
         writeOwner(destination); // Durable exact-name ownership before promotion; detects rename-only crash orphans.
         faults.checkpoint("BEFORE_VERSION_RENAME"); fs.rename(stage, destination); faults.checkpoint("AFTER_VERSION_RENAME");
         if (!verifier.verify(destination, manifest).isValid()) throw new StoreException(RuntimeError.MODEL_CORRUPT);
-        persistSnapshot(snapshot); versions = next;
+        persistSnapshot(snapshot, rollbackSnapshot); versions = next;
         fs.delete(ownerFile(stage)); return version;
     }
     public synchronized LoadLease acquire(ModelVersion version) throws IOException { return acquireInternal(version, false); }
     public synchronized LoadLease acquireReady(ModelVersion version) throws IOException { return acquireInternal(version, true); }
     private LoadLease acquireInternal(ModelVersion handle, boolean requireReady) throws IOException {
+        recoverStagedQuarantine();
         ModelVersion version = current(handle);
         if (version == null) throw new StoreException(RuntimeError.MODEL_MISSING);
         if (version.state() == ModelVersion.State.CORRUPT || !verifier.verify(version.directory(), version.manifest()).isValid()) {
@@ -114,7 +203,9 @@ public final class ModelStore {
     }
     /** Host calls only after provider compatibility/smoke/init succeeds for its current prepare generation. */
     public synchronized void markReady(LoadLease lease) throws IOException {
-        if (lease == null || !lease.belongsTo(this) || !isUsable(lease)) throw new StoreException(RuntimeError.MODEL_MISSING);
+        if (lease == null || !lease.belongsTo(this)) throw new StoreException(RuntimeError.MODEL_MISSING);
+        recoverStagedQuarantine();
+        if (!isUsable(lease)) throw new StoreException(RuntimeError.MODEL_MISSING);
         ModelVersion version = current(lease.version());
         if (!verifier.verify(version.directory(), version.manifest()).isValid()) { corrupt(version); throw new StoreException(RuntimeError.MODEL_CORRUPT); }
         Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions);
@@ -122,10 +213,14 @@ public final class ModelStore {
             throw new StoreException(RuntimeError.MODEL_IN_USE);
         }
         next.put(version.identity(), version.withState(ModelVersion.State.READY));
-        Map<String, ModelVersion.Identity> nextGood = new LinkedHashMap<>(good); nextGood.put(version.manifest().id, version.identity());
-        persist(next, nextGood); versions = next; good = nextGood;
+        Map<String, ModelVersion.Identity> nextGood = new LinkedHashMap<>(good);
+        Map<String, ModelVersion.Identity> nextRollback = new LinkedHashMap<>(rollback);
+        ModelVersion.Identity previous = nextGood.put(version.manifest().id, version.identity());
+        if (previous != null && !previous.equals(version.identity())) nextRollback.put(version.manifest().id, previous);
+        persist(next, nextGood, nextRollback); versions = next; good = nextGood; rollback = nextRollback;
     }
     public synchronized void unloadIdle() throws IOException {
+        recoverStagedQuarantine();
         long now = clock.nowMs(); Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions); boolean changed = false;
         for (ModelVersion v : versions.values()) {
             Long since = idleSince.get(v.identity());
@@ -133,26 +228,40 @@ public final class ModelStore {
                 next.put(v.identity(), v.withState(ModelVersion.State.INSTALLED)); changed = true;
             }
         }
-        if (changed) { persist(next, good); versions = next; }
+        if (changed) { persist(next, good, rollback); versions = next; }
     }
     /** Residency owner must release its provider when this transition reports INSTALLED. */
     public synchronized void unload(ModelVersion handle) throws IOException {
+        recoverStagedQuarantine();
         ModelVersion v = current(handle); if (v == null) throw new StoreException(RuntimeError.MODEL_MISSING);
         if (leaseCount(v) > 0) throw new StoreException(RuntimeError.MODEL_IN_USE);
         Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions);
-        if (v.state() == ModelVersion.State.READY) { next.put(v.identity(), v.withState(ModelVersion.State.INSTALLED)); persist(next, good); versions = next; }
+        if (v.state() == ModelVersion.State.READY) { next.put(v.identity(), v.withState(ModelVersion.State.INSTALLED)); persist(next, good, rollback); versions = next; }
     }
     public synchronized RemovalResult remove(ModelVersion handle) throws IOException {
+        recoverStagedQuarantine();
         ModelVersion v = current(handle); if (v == null) return RemovalResult.MODEL_MISSING;
         if (leaseCount(v) > 0) return RemovalResult.MODEL_IN_USE;
         if (!owned(v.directory(), versionsDir)) throw new StoreException(RuntimeError.MODEL_CORRUPT);
         Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions); next.remove(v.identity());
         Map<String, ModelVersion.Identity> nextGood = new LinkedHashMap<>(good);
-        if (v.identity().equals(nextGood.get(v.manifest().id))) nextGood.remove(v.manifest().id);
-        persist(next, nextGood); versions = next; good = nextGood; idleSince.remove(v.identity());
+        Map<String, ModelVersion.Identity> nextRollback = new LinkedHashMap<>(rollback);
+        String id = v.manifest().id;
+        if (v.identity().equals(nextGood.get(id))) {
+            nextGood.remove(id);
+            ModelVersion.Identity candidate = nextRollback.remove(id);
+            if (candidate != null && next.containsKey(candidate) && next.get(candidate).state() != ModelVersion.State.CORRUPT)
+                nextGood.put(id, candidate);
+        } else if (v.identity().equals(nextRollback.get(id))) {
+            nextRollback.remove(id);
+        }
+        // Commit the bounded metadata transaction before touching payload. A later delete fault
+        // leaves an exact-owned unregistered orphan for explicit retry, never a dangling reference.
+        long removedBytes = checkedAdd(bytes(v.directory(), 0), ownerFile(v.directory()).length());
+        persist(next, nextGood, nextRollback, true, removedBytes); versions = next; good = nextGood; rollback = nextRollback; idleSince.remove(v.identity());
         deleteTree(v.directory(), 0); fs.delete(ownerFile(v.directory())); return RemovalResult.REMOVED;
     }
-    public synchronized ModelRegistry registry() { return new ModelRegistry(versions, good); }
+    public synchronized ModelRegistry registry() { return new ModelRegistry(versions, good, rollback); }
     public File rootDirectory() { return root; }
     /** Includes owner-only residue; an absent directory still names an exact-owned cleanup target. */
     public synchronized List<File> orphanStages() {
@@ -201,11 +310,31 @@ public final class ModelStore {
         return current != null && current.directory().equals(handle.directory()) ? current : null;
     }
     private void corrupt(ModelVersion version) throws IOException {
+        recoverStagedQuarantine();
         Map<ModelVersion.Identity, ModelVersion> next = new LinkedHashMap<>(versions); next.put(version.identity(), version.withState(ModelVersion.State.CORRUPT));
         Map<String, ModelVersion.Identity> nextGood = new LinkedHashMap<>(good);
-        if (version.identity().equals(nextGood.get(version.manifest().id))) nextGood.remove(version.manifest().id);
+        Map<String, ModelVersion.Identity> nextRollback = new LinkedHashMap<>(rollback);
+        String id = version.manifest().id;
+        if (version.identity().equals(nextGood.get(id))) {
+            nextGood.remove(id);
+            ModelVersion.Identity candidate = nextRollback.remove(id);
+            if (candidate != null && next.containsKey(candidate) && next.get(candidate).state() != ModelVersion.State.CORRUPT)
+                nextGood.put(id, candidate);
+        } else if (version.identity().equals(nextRollback.get(id))) {
+            nextRollback.remove(id);
+        }
         // Immediately revoke in-memory permission even if durable recording encounters a disk fault.
-        versions = next; good = nextGood; persist(next, nextGood);
+        versions = next; good = nextGood; rollback = nextRollback; persist(next, nextGood, nextRollback);
+    }
+    /** Quarantines a version without deleting files that a late native task may still reference. */
+    public synchronized void markCorrupt(ModelVersion handle) throws IOException {
+        recoverStagedQuarantine();
+        ModelVersion version = current(handle);
+        if (version == null) throw new StoreException(RuntimeError.MODEL_MISSING);
+        // Retry the durable quarantine even when the in-memory state was already
+        // changed by a previous write failure. This makes recovery idempotent
+        // across a disk fault instead of falsely reporting success.
+        corrupt(version);
     }
     private void mkdir(File directory) throws IOException {
         safe(directory); if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("store directory unavailable"); safe(directory);
@@ -248,10 +377,25 @@ public final class ModelStore {
         if (directory.isDirectory()) { File[] children = directory.listFiles(); if (children == null) throw new IOException("unreadable owned directory"); for (File child : children) deleteTree(child, depth + 1); }
         fs.delete(directory);
     }
-    private void persist(Map<ModelVersion.Identity, ModelVersion> next, Map<String, ModelVersion.Identity> nextGood) throws IOException {
-        persistSnapshot(snapshotBytes(next, nextGood));
+    private void persist(Map<ModelVersion.Identity, ModelVersion> next, Map<String, ModelVersion.Identity> nextGood,
+                         Map<String, ModelVersion.Identity> nextRollback) throws IOException {
+        persist(next, nextGood, nextRollback, false);
     }
-    private byte[] snapshotBytes(Map<ModelVersion.Identity, ModelVersion> next, Map<String, ModelVersion.Identity> nextGood) throws IOException {
+    private void persist(Map<ModelVersion.Identity, ModelVersion> next, Map<String, ModelVersion.Identity> nextGood,
+                         Map<String, ModelVersion.Identity> nextRollback, boolean reclamation) throws IOException {
+        persist(next, nextGood, nextRollback, reclamation, 0);
+    }
+    private void persist(Map<ModelVersion.Identity, ModelVersion> next, Map<String, ModelVersion.Identity> nextGood,
+                         Map<String, ModelVersion.Identity> nextRollback, boolean reclamation,
+                         long removedBytes) throws IOException {
+        recoverStagedQuarantine();
+        byte[] snapshot = snapshotBytes(next, nextGood);
+        byte[] rollbackSnapshot = rollbackBytes(generation + 1, nextRollback);
+        admitSnapshot(snapshot, 0, removedBytes, rollbackSnapshot.length + 40L, reclamation);
+        persistSnapshot(snapshot, rollbackSnapshot);
+    }
+    private byte[] snapshotBytes(Map<ModelVersion.Identity, ModelVersion> next,
+                                 Map<String, ModelVersion.Identity> nextGood) throws IOException {
         if (generation >= 9_007_199_254_740_991L) throw new StoreException(RuntimeError.BACKPRESSURE);
         long nextGeneration = generation + 1;
         BoundedBytes data = new BoundedBytes(); DataOutputStream payload = new DataOutputStream(data);
@@ -260,20 +404,50 @@ public final class ModelStore {
         payload.writeInt(nextGood.size()); for (Map.Entry<String, ModelVersion.Identity> entry : nextGood.entrySet()) { payload.writeUTF(entry.getKey()); payload.writeUTF(entry.getValue().version); }
         payload.flush(); return data.bytes();
     }
-    private void admitSnapshot(byte[] contents, long addedOwnerBytes, long removedOwnerBytes) throws IOException {
+    private byte[] rollbackBytes(long nextGeneration, Map<String, ModelVersion.Identity> entries) throws IOException {
+        BoundedBytes data = new BoundedBytes(); DataOutputStream payload = new DataOutputStream(data);
+        payload.writeLong(nextGeneration); payload.writeInt(entries.size());
+        for (Map.Entry<String, ModelVersion.Identity> entry : entries.entrySet()) {
+            payload.writeUTF(entry.getKey()); payload.writeUTF(entry.getValue().version);
+        }
+        payload.flush(); return data.bytes();
+    }
+    private void admitSnapshot(byte[] contents, long addedOwnerBytes, long removedBytes,
+                               long rollbackRecordBytes, boolean reclamation) throws IOException {
         File tmp = new File(root, "registry.tmp"), target = new File(root, "registry." + ((generation + 1) % 2)); safe(tmp); safe(target);
+        File rollbackTmp = new File(root, "rollback.tmp"), rollbackTarget = new File(root, "rollback." + ((generation + 1) % 2));
+        safe(rollbackTmp); safe(rollbackTarget);
         long current = usedBytes(), recordBytes = contents.length + 40L;
-        long growth = checkedAdd(addedOwnerBytes, Math.max(0, recordBytes - tmp.length()));
-        long retained = current - tmp.length() - target.length() - removedOwnerBytes;
-        long finalBytes = checkedAdd(checkedAdd(retained, recordBytes), addedOwnerBytes);
-        if (retained < 0 || finalBytes > budget.quotaBytes() || !budget.allows(current, growth, fs.usableSpace(root))) throw new StoreException(RuntimeError.BACKPRESSURE);
+        long initial = checkedAdd(current, addedOwnerBytes);
+        long afterRollbackWrite = checkedAdd(checkedSubtract(initial, rollbackTmp.length()), rollbackRecordBytes);
+        long afterRollbackDelete = checkedSubtract(afterRollbackWrite, rollbackTarget.length());
+        long afterRegistryWrite = checkedAdd(checkedSubtract(afterRollbackDelete, tmp.length()), recordBytes);
+        long peak = Math.max(initial, Math.max(afterRollbackWrite, afterRegistryWrite));
+        long growth = peak <= current ? 0 : checkedSubtract(peak, current);
+        long retained = checkedSubtract(checkedSubtract(checkedSubtract(checkedSubtract(current,
+                tmp.length()), target.length()), rollbackTmp.length()), rollbackTarget.length());
+        retained = checkedSubtract(retained, removedBytes);
+        long finalBytes = checkedAdd(checkedAdd(retained, recordBytes), checkedAdd(rollbackRecordBytes, addedOwnerBytes));
+        long free = fs.usableSpace(root);
+        boolean admitted = reclamation ? budget.allowsReclamation(current, growth, free) : budget.allows(current, growth, free);
+        if (retained < 0 || finalBytes > budget.quotaBytes() || !admitted) throw new StoreException(RuntimeError.BACKPRESSURE);
     }
     private static long checkedAdd(long a, long b) throws IOException {
         if (a < 0 || b < 0 || a > Long.MAX_VALUE - b) throw new StoreException(RuntimeError.BACKPRESSURE); return a + b;
     }
-    private void persistSnapshot(byte[] contents) throws IOException {
-        admitSnapshot(contents, 0, 0);
+    private static long checkedSubtract(long a, long b) throws IOException {
+        if (a < 0 || b < 0 || b > a) throw new StoreException(RuntimeError.BACKPRESSURE); return a - b;
+    }
+    private void persistSnapshot(byte[] contents, byte[] rollbackContents) throws IOException {
         long nextGeneration = generation + 1;
+        File rollbackTmp = new File(root, "rollback.tmp"), rollbackTarget = new File(root, "rollback." + (nextGeneration % 2));
+        safe(rollbackTmp); safe(rollbackTarget);
+        try (FileOutputStream raw = new FileOutputStream(rollbackTmp); DataOutputStream out = new DataOutputStream(raw)) {
+            out.writeInt(RECORD_MAGIC); out.writeInt(rollbackContents.length); out.write(rollbackContents); out.write(digest(rollbackContents)); out.flush(); fs.sync(raw);
+        }
+        faults.checkpoint("AFTER_ROLLBACK_SYNC");
+        fs.delete(rollbackTarget); faults.checkpoint("BEFORE_ROLLBACK_RENAME"); fs.rename(rollbackTmp, rollbackTarget);
+
         File tmp = new File(root, "registry.tmp"), target = new File(root, "registry." + (nextGeneration % 2)); safe(tmp); safe(target);
         try (FileOutputStream raw = new FileOutputStream(tmp); DataOutputStream out = new DataOutputStream(raw)) {
             out.writeInt(RECORD_MAGIC); out.writeInt(contents.length); out.write(contents); out.write(digest(contents)); out.flush(); fs.sync(raw);
@@ -320,8 +494,63 @@ public final class ModelStore {
             return payload.read() == -1 ? new Snapshot(gen, entries, knownGood) : null;
         } catch (IOException | IllegalArgumentException ex) { return null; }
     }
+    private RollbackSnapshot readRollback(File file) throws IOException {
+        safe(file); if (!file.isFile()) return null;
+        if (file.length() < 40 || file.length() > MAX_RECORD_BYTES + 40L) return null;
+        try (DataInputStream in = new DataInputStream(new FileInputStream(file))) {
+            if (in.readInt() != RECORD_MAGIC) return null; int size = in.readInt(); if (size < 0 || size > MAX_RECORD_BYTES) return null;
+            byte[] contents = new byte[size], checksum = new byte[32]; in.readFully(contents); in.readFully(checksum);
+            if (in.read() != -1 || !MessageDigest.isEqual(checksum, digest(contents))) return null;
+            DataInputStream payload = new DataInputStream(new ByteArrayInputStream(contents)); long gen = payload.readLong();
+            if (gen < 1 || gen > 9_007_199_254_740_991L) return null;
+            Map<String, ModelVersion.Identity> entries = new LinkedHashMap<>();
+            for (int n = ModelManifest.count(payload, ModelRegistry.MAX_VERSIONS); n > 0; n--) {
+                String id = payload.readUTF(); ModelVersion.Identity key = new ModelVersion.Identity(id, payload.readUTF());
+                if (rollbackIdentity(entries, id, key)) return null;
+            }
+            return payload.read() == -1 ? new RollbackSnapshot(gen, entries) : null;
+        } catch (IOException | IllegalArgumentException ex) { return null; }
+    }
+    private static RollbackSnapshot matchingRollback(long generation, RollbackSnapshot first,
+                                                     RollbackSnapshot second) {
+        return first != null && first.generation == generation ? first
+                : second != null && second.generation == generation ? second : null;
+    }
+    private static boolean rollbackIdentity(Map<String, ModelVersion.Identity> entries, String id,
+                                            ModelVersion.Identity key) {
+        return entries.put(id, key) != null;
+    }
+    private static Map<String, ModelVersion.Identity> validRollback(Map<String, ModelVersion.Identity> candidate,
+                                                                     Map<ModelVersion.Identity, ModelVersion> versions,
+                                                                     Map<String, ModelVersion.Identity> good) {
+        Map<String, ModelVersion.Identity> out = new LinkedHashMap<>();
+        for (Map.Entry<String, ModelVersion.Identity> entry : candidate.entrySet()) {
+            ModelVersion version = versions.get(entry.getValue());
+            if (version != null && !entry.getValue().equals(good.get(entry.getKey()))
+                    && version.state() != ModelVersion.State.CORRUPT) out.put(entry.getKey(), entry.getValue());
+        }
+        return out;
+    }
+    private static boolean containsNewCorruption(Snapshot staged, Snapshot committed) {
+        for (Map.Entry<ModelVersion.Identity, ModelVersion> entry : staged.versions.entrySet()) {
+            if (entry.getValue().state() != ModelVersion.State.CORRUPT) continue;
+            ModelVersion previous = committed == null ? null : committed.versions.get(entry.getKey());
+            if (previous == null || previous.state() != ModelVersion.State.CORRUPT) return true;
+        }
+        return false;
+    }
     private static final class Snapshot {
-        final long generation; final Map<ModelVersion.Identity, ModelVersion> versions; final Map<String, ModelVersion.Identity> good;
-        Snapshot(long generation, Map<ModelVersion.Identity, ModelVersion> versions, Map<String, ModelVersion.Identity> good) { this.generation = generation; this.versions = versions; this.good = good; }
+        final long generation; final Map<ModelVersion.Identity, ModelVersion> versions;
+        final Map<String, ModelVersion.Identity> good;
+        Snapshot(long generation, Map<ModelVersion.Identity, ModelVersion> versions,
+                 Map<String, ModelVersion.Identity> good) {
+            this.generation = generation; this.versions = versions; this.good = good;
+        }
+    }
+    private static final class RollbackSnapshot {
+        final long generation; final Map<String, ModelVersion.Identity> entries;
+        RollbackSnapshot(long generation, Map<String, ModelVersion.Identity> entries) {
+            this.generation = generation; this.entries = entries;
+        }
     }
 }

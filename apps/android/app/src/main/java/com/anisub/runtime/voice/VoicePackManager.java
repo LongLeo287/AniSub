@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Voice-pack lifecycle: NONE -> DOWNLOADING -> VERIFYING -> READY, or ERROR.
@@ -33,7 +34,8 @@ public final class VoicePackManager {
     public enum State { NONE, DOWNLOADING, VERIFYING, READY, ERROR }
     /** Error codes; the UI maps them to Vietnamese text. */
     public static final String E_NO_SPACE = "NO_SPACE", E_NETWORK = "NETWORK", E_CORRUPT = "CORRUPT",
-            E_CANCELLED = "CANCELLED", E_INCOMPATIBLE = "INCOMPATIBLE", E_STORAGE = "STORAGE", E_IN_USE = "IN_USE";
+            E_CANCELLED = "CANCELLED", E_INCOMPATIBLE = "INCOMPATIBLE", E_STORAGE = "STORAGE", E_IN_USE = "IN_USE",
+            E_SMOKE_TIMEOUT = "SMOKE_TIMEOUT";
     public static final int MAX_ATTEMPTS = 3; // first try + 2 retries per file
     static final long PROGRESS_STEP = 512 << 10;
 
@@ -53,6 +55,8 @@ public final class VoicePackManager {
     }
     /** Optional post-install engine smoke test; returns null on success or an error code. */
     public interface SmokeTest { String run(File packDirectory, VoiceCatalog.Pack pack); }
+    /** Runtime admission before any network or staging mutation is allowed. */
+    public interface CompatibilityGate { boolean compatible(VoiceCatalog.Pack pack); }
 
     /** Immutable status snapshot, safe to send to clients. */
     public static final class Status {
@@ -71,6 +75,7 @@ public final class VoicePackManager {
     private final FileFetcher fetcher;
     private final SmokeTest smoke;
     private final Listener listener;
+    private final CompatibilityGate compatibilityGate;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> { Thread t = new Thread(r, "anisub-voice-download"); t.setDaemon(true); return t; });
     private final Object lock = new Object();
     private volatile List<ModelVersion> snapshot = Collections.emptyList();
@@ -78,7 +83,8 @@ public final class VoicePackManager {
     private long done, total, lastPublished;
     private String error;
     private volatile boolean cancelRequested, keepPreviousUntilRestart;
-    private boolean busy;
+    private volatile boolean busy;
+    private boolean deleteInFlight, closed;
 
     /** Manager of the catalog's default (Vietnamese, minor 1) pack. */
     public VoicePackManager(ModelStore store, VoiceCatalog catalog, HttpSource http, SmokeTest smoke, Listener listener) {
@@ -92,8 +98,15 @@ public final class VoicePackManager {
 
     /** Manager of one catalog pack ({@code packId}); several managers may share one store. */
     public VoicePackManager(ModelStore store, VoiceCatalog catalog, String packId, FileFetcher fetcher, SmokeTest smoke, Listener listener) {
+        this(store, catalog, packId, fetcher, smoke, listener, null);
+    }
+
+    /** Manager with a fail-closed runtime gate evaluated before a user-authorized download. */
+    public VoicePackManager(ModelStore store, VoiceCatalog catalog, String packId, FileFetcher fetcher,
+                            SmokeTest smoke, Listener listener, CompatibilityGate compatibilityGate) {
         if (store == null || catalog == null || fetcher == null || listener == null) throw new IllegalArgumentException("ports");
         this.store = store; this.catalog = catalog; this.fetcher = fetcher; this.smoke = smoke; this.listener = listener;
+        this.compatibilityGate = compatibilityGate;
         this.packId = packId;
         refresh();
         saveInstalledDescriptor();
@@ -149,6 +162,12 @@ public final class VoicePackManager {
     public ModelVersion installed() {
         VoiceCatalog.Pack pack = pack();
         if (pack == null) return null;
+        if (busy) {
+            // During an update, the catalog-version candidate is installed before native smoke
+            // completes. Normal callers may only continue using the persisted trusted version.
+            ModelVersion trusted = store.registry().lastKnownGood(pack.id);
+            return trusted != null && trusted.state() != ModelVersion.State.CORRUPT ? trusted : null;
+        }
         ModelVersion best = null;
         for (ModelVersion v : snapshot) {
             if (!v.manifest().id.equals(pack.id) || v.state() == ModelVersion.State.CORRUPT) continue;
@@ -168,32 +187,72 @@ public final class VoicePackManager {
 
     private void refresh() { snapshot = store.registry().versions(); }
 
-    /** Remove unused predecessors, but retain the last model proven READY for rollback. */
+    /** Remove unused predecessors, but retain the current model and one persisted rollback candidate. */
     private void cleanupSuperseded() {
-        VoiceCatalog.Pack pack = pack();
-        ModelVersion current = installed();
-        if (pack == null || current == null || !current.manifest().version.equals(pack.version)) return;
-        ModelVersion lastGood = store.registry().lastKnownGood(pack.id);
-        for (ModelVersion v : snapshot) {
-            if (v.manifest().id.equals(pack.id) && !v.identity().equals(current.identity())
-                    && (lastGood == null || !v.identity().equals(lastGood.identity()))) {
-                try { store.remove(v); } catch (IOException ignored) { /* retried next start */ }
+        cleanupSuperseded(null);
+    }
+
+    private void cleanupSuperseded(ModelVersion promoted) {
+        // The pointer decision and each removal must share the store monitor. A
+        // concurrent quarantine can otherwise promote the rollback candidate
+        // after keep was computed but before the stale snapshot is removed.
+        synchronized (store) {
+            refresh();
+            VoiceCatalog.Pack pack = pack();
+            ModelVersion current = promoted == null ? installed() : promoted;
+            if (pack == null || current == null || !current.manifest().version.equals(pack.version)) return;
+            ModelVersion lastGood = store.registry().lastKnownGood(pack.id);
+            ModelVersion rollback = store.registry().rollbackCandidate(pack.id);
+            // Before promotion, the catalog version is only a candidate: keep the
+            // current last-known-good. After promotion, that current version becomes
+            // the rollback candidate. Never retain both historical pointers at once.
+            ModelVersion keep = lastGood != null && current.identity().equals(lastGood.identity()) ? rollback : lastGood;
+            for (ModelVersion v : snapshot) {
+                if (v.manifest().id.equals(pack.id) && !v.identity().equals(current.identity())
+                        && (keep == null || !v.identity().equals(keep.identity()))) {
+                    try { store.remove(v); } catch (IOException ignored) { /* retried next start */ }
+                }
             }
+            refresh();
         }
-        refresh();
     }
 
     /** Starts the single allowed download. Requires explicit consent; returns false when busy. */
     public boolean download(boolean consent) {
         VoiceCatalog.Pack pack = pack();
         if (!consent || pack == null) return false;
+        boolean incompatible = false;
         synchronized (lock) {
-            if (busy) return false;
-            busy = true; cancelRequested = false; done = 0; lastPublished = 0; total = pack.totalBytes; error = null; state = State.DOWNLOADING;
+            if (busy || deleteInFlight || closed) return false;
+            if (compatibilityGate != null) {
+                boolean compatible;
+                try { compatible = compatibilityGate.compatible(pack); }
+                catch (RuntimeException rejected) { compatible = false; }
+                if (!compatible) {
+                    state = installed() != null ? State.READY : State.ERROR;
+                    error = E_INCOMPATIBLE;
+                    incompatible = true;
+                } else {
+                    busy = true; cancelRequested = false; done = 0; lastPublished = 0; total = pack.totalBytes; error = null; state = State.DOWNLOADING;
+                }
+            } else {
+                busy = true; cancelRequested = false; done = 0; lastPublished = 0; total = pack.totalBytes; error = null; state = State.DOWNLOADING;
+            }
         }
+        if (incompatible) { publish(); return false; }
         publish();
-        worker.execute(() -> run(pack));
-        return true;
+        try {
+            worker.execute(() -> run(pack));
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            synchronized (lock) {
+                busy = false;
+                state = closed ? State.NONE : installed() != null ? State.READY : State.NONE;
+                error = null;
+            }
+            publish();
+            return false;
+        }
     }
 
     /** Cancels promptly: also closes the in-flight response so a stalled read cannot delay it. */
@@ -204,24 +263,32 @@ public final class VoicePackManager {
 
     /** Removes the installed (or corrupt) pack unless a speech session holds its lease. Not on the main thread. */
     public String delete() {
-        synchronized (lock) { if (busy) return E_IN_USE; }
-        List<ModelVersion> targets = new ArrayList<>();
-        for(ModelVersion v:snapshot)if(v.manifest().id.equals(packId))targets.add(v);
-        for(ModelVersion v:targets)if(store.leaseCount(v)>0)return E_IN_USE;
         try {
-            for (ModelVersion t : targets) {
-                RemovalResult r = store.remove(t);
-                if (r == RemovalResult.MODEL_IN_USE) { refresh(); return E_IN_USE; }
+            synchronized (lock) {
+                if (busy || deleteInFlight) return E_IN_USE;
+                deleteInFlight = true;
             }
-        } catch (IOException e) { refresh(); return E_STORAGE; }
-        refresh();
-        synchronized (lock) { state = installed() != null ? State.READY : State.NONE; error = null; }
-        publish();
-        return null;
+            List<ModelVersion> targets = new ArrayList<>();
+            for(ModelVersion v:snapshot)if(v.manifest().id.equals(packId))targets.add(v);
+            for(ModelVersion v:targets)if(store.leaseCount(v)>0)return E_IN_USE;
+            try {
+                for (ModelVersion t : targets) {
+                    RemovalResult r = store.remove(t);
+                    if (r == RemovalResult.MODEL_IN_USE) { refresh(); return E_IN_USE; }
+                }
+            } catch (IOException e) { refresh(); return E_STORAGE; }
+            refresh();
+            synchronized (lock) { state = installed() != null ? State.READY : State.NONE; error = null; }
+            publish();
+            return null;
+        } finally {
+            synchronized (lock) { deleteInFlight = false; }
+        }
     }
 
     /** Re-verifies every asset digest and pins the pack for native load. Caller closes the lease. Not on the main thread. */
     public LoadLease acquire() throws IOException {
+        if (busy) throw new IOException("VOICE_PACK_BUSY");
         ModelVersion v = installed();
         if (v == null) throw new IOException("VOICE_PACK_MISSING");
         try { return store.acquire(v); }
@@ -235,11 +302,38 @@ public final class VoicePackManager {
         }
     }
 
-    public void shutdown() { cancel(); worker.shutdownNow(); }
+    /**
+     * Pins only the exact candidate directory currently handed to the native smoke callback.
+     * Normal engine callers must use {@link #acquire()}, which is fail-closed while busy.
+     */
+    public LoadLease acquireForSmoke(File directory) throws IOException {
+        if (!busy || directory == null) throw new IOException("VOICE_PACK_SMOKE_NOT_ACTIVE");
+        File expected = directory.getCanonicalFile();
+        ModelVersion candidate = null;
+        for (ModelVersion version : snapshot) {
+            if (version.manifest().id.equals(packId)
+                    && version.directory().getCanonicalFile().equals(expected)) {
+                candidate = version;
+                break;
+            }
+        }
+        if (candidate == null) throw new IOException("VOICE_PACK_SMOKE_CANDIDATE_MISSING");
+        return store.acquire(candidate);
+    }
+
+    public void shutdown() {
+        synchronized (lock) {
+            if (closed) return;
+            closed = true;
+        }
+        cancel(); worker.shutdownNow();
+    }
 
     // --------------------------------------------------------------------------------------
     private void run(VoiceCatalog.Pack pack) {
         File stage = null;
+        ModelVersion candidate = null;
+        boolean smokePassed = false;
         String failure = null;
         try {
             long reserve = pack.totalBytes * 2; // staged copy may coexist with the previous version
@@ -268,33 +362,72 @@ public final class VoicePackManager {
                 failure = "BACKPRESSURE".equals(code) ? E_NO_SPACE : "MODEL_IN_USE".equals(code) ? E_IN_USE : E_CORRUPT;
                 return;
             }
+            candidate = version;
             refresh();
-            if(cancelRequested){try{store.remove(version);}catch(IOException ignored){}failure=E_CANCELLED;return;}
+            if (cancelRequested) {
+                retireCandidate(version);
+                failure = E_CANCELLED;
+                return;
+            }
             if (smoke != null) {
                 String smokeError = smoke.run(version.directory(), pack);
                 if (smokeError != null) {
-                    try { store.remove(version); } catch (IOException ignored) { }
+                    if (E_SMOKE_TIMEOUT.equals(smokeError)) {
+                        // A timed-out native task may still hold the lease. Quarantine the
+                        // version instead of racing its native file access with deletion.
+                        try { store.markCorrupt(version); } catch (IOException ignored) { }
+                    } else {
+                        retireCandidate(version);
+                    }
                     failure = E_INCOMPATIBLE; return;
                 }
             }
-            if (cancelRequested) { try { store.remove(version); } catch(IOException ignored) { } failure=E_CANCELLED;return; }
+            smokePassed = true;
+            if (cancelRequested) {
+                retireCandidate(version);
+                failure = E_CANCELLED;
+                return;
+            }
             // Native espeak may still own predecessor paths until process restart.
             // Cleanup itself also protects the actual last-known-good model and leases.
-            if (!keepPreviousUntilRestart) cleanupSuperseded();
+            if (!keepPreviousUntilRestart) cleanupSuperseded(version);
         } catch (IOException | RuntimeException e) {
+            if (candidate != null && !smokePassed) {
+                // A native smoke exception after install must not leave an untested
+                // candidate selectable after process restart.
+                try { store.markCorrupt(candidate); } catch (IOException ignored) { }
+            }
             failure = E_STORAGE;
         } finally {
             if (stage != null) try { store.discardStage(stage); } catch (IOException ignored) { }
             refresh();
+            boolean notify;
             synchronized (lock) {
                 busy = false;
-                boolean usable = installed() != null;
-                if (failure == null) { state = State.READY; error = null; }
-                else if (E_CANCELLED.equals(failure)) { state = usable ? State.READY : State.NONE; error = null; }
-                else { state = usable ? State.READY : State.ERROR; error = failure; }
+                notify = !closed;
+                if (closed) { state = State.NONE; error = null; }
+                else {
+                    boolean usable = installed() != null;
+                    if (failure == null) { state = State.READY; error = null; }
+                    else if (E_CANCELLED.equals(failure)) { state = usable ? State.READY : State.NONE; error = null; }
+                    else { state = usable ? State.READY : State.ERROR; error = failure; }
+                }
             }
-            publish();
+            if (notify) publish();
         }
+    }
+
+    /** Never expose an installed candidate after cancellation or an untrusted smoke result. */
+    private void retireCandidate(ModelVersion version) {
+        try {
+            store.remove(version);
+        } catch (IOException ignored) {
+            // Removal commits metadata before payload deletion, but a quota or I/O fault can
+            // happen before that commit. Quarantine in-memory/durably so installed() cannot
+            // select an untested candidate after the worker returns.
+            try { store.markCorrupt(version); } catch (IOException ignoredAgain) { }
+        }
+        refresh();
     }
 
     /** Downloads one file with bounded retries/resume and verifies size + SHA-256 before rename. */
@@ -345,7 +478,11 @@ public final class VoicePackManager {
         if (notify) publish();
     }
 
-    private void publish() { listener.changed(status()); }
+    private void publish() {
+        synchronized (lock) {
+            if (!closed) listener.changed(status());
+        }
+    }
 
     private static void delete(File f) { if (f.exists() && !f.delete()) f.deleteOnExit(); }
 

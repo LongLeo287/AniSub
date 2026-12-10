@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "sourceSha256": "864d5ff80bf2ecab6b3d156d7fdfe9c88207d3565888290867982a9d56e383a5",
+  "libraries": [
+    {
+      "abi": "arm64-v8a",
+      "file": "libanisub_gpui.so",
+      "bytes": 9452360,
+      "sha256": "9c07a41afec60cf71fb592b3c370b816809b2c3d899372816edfb77015212302"
+    },
+    {
+      "abi": "arm64-v8a",
+      "file": "libgpui_mobile.so",
+      "bytes": 683224,
+      "sha256": "244e1e771896c2081dc9eca87bee6a36faa3d3ea4f5b4d75fbf97b3cd1ca71c0"
+    },
+    {
+      "abi": "armeabi-v7a",
+      "file": "libanisub_gpui.so",
+      "bytes": 6147684,
+      "sha256": "f74b522cb562683ca307b463dc0b6149ff960113978c2d2a51529d389c627f16"
+    },
+    {
+      "abi": "armeabi-v7a",
+      "file": "libgpui_mobile.so",
+      "bytes": 435180,
+      "sha256": "bdec1063c7c439caacdd759871a8bc28a51e70dbf3ac582153bbb22f1695eafc"
+    },
+    {
+      "abi": "x86",
+      "file": "libanisub_gpui.so",
+      "bytes": 11055220,
+      "sha256": "74d4331749e927b8e0353d7134689ec0328f31a1d59c497f668e7b82fb2003f4"
+    },
+    {
+      "abi": "x86",
+      "file": "libgpui_mobile.so",
+      "bytes": 760924,
+      "sha256": "1cc6fed121933c156f0062dda66c54860b778a3654bc7761cf8b0248532744b7"
+    },
+    {
+      "abi": "x86_64",
+      "file": "libanisub_gpui.so",
+      "bytes": 10956264,
+      "sha256": "1afcfed904a05a57223371ae62090112e5215a0dc2530b053709db277d7c684f"
+    },
+    {
+      "abi": "x86_64",
+      "file": "libgpui_mobile.so",
+      "bytes": 740232,
+      "sha256": "af591f2e1a690da9e3c05e8a0b0b37dab8dcd1823a12b8a318c4ee1c802ac09e"
+    }
+  ]
+}

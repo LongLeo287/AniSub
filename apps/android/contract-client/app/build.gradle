@@ -1,0 +1,19 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.anibox.contract'
+    compileSdk 36
+    defaultConfig {
+        // Test-only package accepted by a DEBUG AniSub build, never by a release build.
+        applicationId 'com.anibox.tv.debug'
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0-test'
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

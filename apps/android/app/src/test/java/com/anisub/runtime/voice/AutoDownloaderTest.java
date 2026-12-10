@@ -5,7 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import static org.junit.Assert.*;
 
-/** First-run automatic download of the default voice / Vietnamese model: no prompt, retry with backoff. */
+/** Explicitly kicked download retry controller: bounded backoff after a failed attempt. */
 public class AutoDownloaderTest {
     final List<Long> delays = new ArrayList<>();
     final List<Runnable> tasks = new ArrayList<>();
@@ -19,7 +19,7 @@ public class AutoDownloaderTest {
 
     void fire() { Runnable r = tasks.remove(0); r.run(); }
 
-    @Test public void firstRunStartsWithoutAskingAndStopsWhenInstalled() {
+    @Test public void explicitlyKickedControllerStartsAndStopsWhenInstalled() {
         auto.kick();
         assertEquals("starts at once", 1, starts);
         auto.kick();
@@ -63,6 +63,17 @@ public class AutoDownloaderTest {
         assertEquals(0, auto.attempts());
     }
 
+    @Test public void successInvalidatesAPendingRetryTimer() {
+        auto.kick();
+        busy = false;
+        auto.finished(false);
+        assertTrue(auto.retryPending());
+        auto.finished(true); // completion callback wins before installed() catches up
+        assertFalse(auto.retryPending());
+        fire();
+        assertEquals("stale timer must not start a duplicate", 1, starts);
+    }
+
     @Test public void pauseStopsRetriesUntilResume() {
         auto.kick(); busy = false;
         auto.finished(false);
@@ -71,6 +82,23 @@ public class AutoDownloaderTest {
         assertEquals(1, starts);
         auto.resume();
         assertEquals(2, starts);
+    }
+
+    @Test public void pausedControllerDoesNotStartBeforeConsent() {
+        final int[] starts = {0};
+        final List<Runnable> retries = new ArrayList<>();
+        AutoDownloader consented = new AutoDownloader(new AutoDownloader.Target() {
+            public boolean installed() { return false; }
+            public boolean busy() { return false; }
+            public boolean start() { starts[0]++; return true; }
+        }, (task, ms) -> retries.add(task));
+        consented.pause();
+        consented.kick();
+        consented.finished(false);
+        assertEquals("no transfer before explicit opt-in", 0, starts[0]);
+        assertTrue("manual failure does not schedule a retry", retries.isEmpty());
+        consented.resume();
+        assertEquals("opt-in resumes the controller", 1, starts[0]);
     }
 
     static int indexOf(long delay) {

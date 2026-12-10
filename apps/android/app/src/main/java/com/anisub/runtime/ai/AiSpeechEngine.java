@@ -2,7 +2,9 @@ package com.anisub.runtime.ai;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Build;
 import com.anisub.runtime.models.LoadLease;
+import com.anisub.runtime.models.ModelCompatibility;
 import com.anisub.runtime.voice.EspeakData;
 import com.anisub.runtime.voice.VoiceCatalog;
 import com.anisub.runtime.voice.VoicePackManager;
@@ -12,6 +14,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * On-device AI narration engine: verified voice-pack lease -> sherpa-onnx -> NarrationPipeline
@@ -19,7 +22,8 @@ import java.util.concurrent.Executors;
  * main looper. Unloads after {@link #IDLE_UNLOAD_MS} without use.
  */
 public final class AiSpeechEngine {
-    public static final long IDLE_UNLOAD_MS = 60_000, LOAD_DEADLINE_MS = 60_000, STALL_MS = 10_000;
+    public static final long IDLE_UNLOAD_MS = 60_000, LOAD_DEADLINE_MS = 60_000, STALL_MS = 10_000,
+            SMOKE_TIMEOUT_MS = 120_000;
     public enum State { IDLE, LOADING, READY, FAILED }
     /** Voice pack manager for a voice language ("vi" / "en"), or null when none exists. */
     public interface PackResolver { VoicePackManager forLanguage(String language); default VoicePackManager forVoice(String id, String lang) { return forLanguage(lang); } }
@@ -40,6 +44,7 @@ public final class AiSpeechEngine {
     private State state = State.IDLE;
     private String error;
     private long loadGeneration;
+    private volatile java.util.concurrent.atomic.AtomicBoolean loadCancellation;
     private LoadLease lease;
     private SherpaSynthesizer synth;
     private NarrationPipeline pipeline;
@@ -53,6 +58,8 @@ public final class AiSpeechEngine {
     /** Configuration of the resident (or loading) synthesizer; null when nothing is loaded. */
     private String activeLang, activeVoice;
     private AniSubPrefs.Snapshot activeSettings;
+    /** Set once the host is replacing this instance; no new work may enter its loader. */
+    private boolean retired;
 
     /**
      * @param packs voice pack per language
@@ -89,6 +96,7 @@ public final class AiSpeechEngine {
 
     /** Idempotent asynchronous load. Re-verifies the pack (full SHA-256) before native load. */
     public synchronized void load() {
+        if (retired) return;
         main.removeCallbacks(idleUnload);
         if (state == State.LOADING || state == State.READY) return;
         state = State.LOADING; error = null;
@@ -96,45 +104,70 @@ public final class AiSpeechEngine {
         final String lang = language;
         final String selectedVoice = voiceId;
         final AniSubPrefs.Snapshot selectedSettings = settings;
+        final java.util.concurrent.atomic.AtomicBoolean loadCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        loadCancellation = loadCancelled;
         activeLang = lang; activeVoice = selectedVoice; activeSettings = selectedSettings;
         final VoicePackManager voices = packs.forVoice(selectedVoice, lang);
         notifyChanged();
         final Runnable timeout = () -> {
             synchronized (AiSpeechEngine.this) {
+                if (loadCancellation == loadCancelled) loadCancellation.set(true);
                 if (loadGeneration != generation || state != State.LOADING) return;
                 loadGeneration++; state = State.FAILED; error = "TIMEOUT"; // late result is discarded
             }
             notifyChanged();
         };
-        main.postDelayed(timeout, LOAD_DEADLINE_MS);
-        loader.execute(() -> {
+        if (!main.postDelayed(timeout, LOAD_DEADLINE_MS)) {
+            // Without a deadline, native preparation could remain LOADING forever during
+            // looper teardown. Retire the generation before any worker/native work starts.
+            loadCancelled.set(true);
+            loadGeneration++;
+            state = State.FAILED;
+            error = "PROVIDER_FAILED";
+            loadCancellation = null;
+            notifyChanged();
+            return;
+        }
+        try {
+            loader.execute(() -> {
             LoadLease l = null; SherpaSynthesizer s = null; NarrationPipeline p = null; String failure = null;
+            String resolvedVoiceId = null;
             try {
                 if (voices == null) throw new java.io.IOException("VOICE_PACK_MISSING");
                 l = voices.acquire();
                 VoiceCatalog.Pack pack = voices.installedPack();
                 if (pack == null || !pack.version.equals(l.version().manifest().version)) throw new IllegalStateException("MODEL_INCOMPATIBLE");
+                String abi = ModelCompatibility.selectAbi(l.version().manifest(), Build.SUPPORTED_ABIS);
+                ModelCompatibility.Result compatibility = ModelCompatibility.check(
+                        l.version().manifest(), Build.VERSION.SDK_INT, abi, pack.engine, 1);
+                if (!compatibility.compatible()) throw new IllegalStateException("MODEL_INCOMPATIBLE");
                 File dir = l.version().directory();
                 File espeak = EspeakData.prepare(espeakRoot, dir, pack);
                 VoiceCatalog.Voice v = pack.voice(selectedVoice);
                 if (v == null) throw new IllegalStateException("VOICE_MISSING");
+                resolvedVoiceId = resolvedVoiceId(selectedVoice, v);
                 s = new SherpaSynthesizer(new File(dir, pack.model), new File(dir, pack.tokens), espeak, threads, v.speakerId, selectedSettings);
-                s.synthesize(warmUpText(pack.language), 1f, () -> false); // warm-up so the first cue is not cold
+                float[] warmup = s.synthesize(warmUpText(pack.language), 1f, loadCancelled::get); // warm-up so the first cue is not cold
+                if (!warmupAccepted(warmup)) throw new java.io.IOException("WARMUP_FAILED");
+                if (loadCancelled.get()) throw new java.io.IOException("LOAD_CANCELLED");
                 p = new NarrationPipeline(s, new AudioTrackSink(), new Relay(), rates, STALL_MS);
+                if (!p.prepareOutput()) failure = "PROVIDER_FAILED";
             } catch (Throwable t) {
                 String m = t.getMessage() == null ? "" : t.getMessage();
-                failure = t instanceof java.io.IOException && m.contains("CORRUPT") ? "MODEL_CORRUPT"
+                failure = m.contains("MODEL_INCOMPATIBLE") ? "MODEL_INCOMPATIBLE"
+                        : t instanceof java.io.IOException && m.contains("CORRUPT") ? "MODEL_CORRUPT"
                         : t instanceof java.io.IOException && m.contains("VOICE_PACK_MISSING") ? "VOICE_PACK_MISSING"
                         : t instanceof UnsatisfiedLinkError ? "NATIVE_UNAVAILABLE" : "PROVIDER_FAILED";
             }
             boolean accepted;
             synchronized (AiSpeechEngine.this) {
+                if (loadCancellation == loadCancelled) loadCancellation = null;
                 accepted = loadGeneration == generation && state == State.LOADING;
                 if(accepted&&failure==null)try{voices.markReady(l);}catch(java.io.IOException e){failure="PROVIDER_FAILED";}
                 if (accepted && failure == null) {
                     lease = l; synth = s; pipeline = p; state = State.READY; loadedPackVersion = l.version().manifest().version;
-                    loadedLanguage = lang; loadedVoiceId = selectedVoice; loadedPacks = voices;
-                    android.util.Log.i("AniSub","voice_ready id="+selectedVoice+" language="+lang);
+                    loadedLanguage = lang; loadedVoiceId = resolvedVoiceId; loadedPacks = voices;
+                    android.util.Log.i("AniSub","voice_ready id="+resolvedVoiceId+" language="+lang);
                 } else if (accepted) { state = State.FAILED; error = failure; }
             }
             if (!accepted || failure != null) {
@@ -144,7 +177,18 @@ public final class AiSpeechEngine {
             }
             main.removeCallbacks(timeout);
             if (accepted) notifyChanged();
-        });
+            });
+        } catch (RejectedExecutionException closed) {
+            // Engine replacement can close the executor between state admission and execute().
+            // Retire this load instead of exposing a permanently LOADING engine.
+            loadCancelled.set(true);
+            loadGeneration++;
+            state = State.FAILED;
+            error = "PROVIDER_FAILED";
+            loadCancellation = null;
+            main.removeCallbacks(timeout);
+            notifyChanged();
+        }
     }
 
     /** Chooses the next load only. Existing sessions keep their immutable speaker/settings. */
@@ -170,26 +214,46 @@ public final class AiSpeechEngine {
                 && java.util.Objects.equals(activeLang, lang) && java.util.Objects.equals(activeVoice, id)
                 && activeSettings.sameSynthesis(snapshot);
     }
+    /** Reports the catalog voice actually selected when a caller omitted voiceId and the pack chose its default. */
+    public static String resolvedVoiceId(String requested, VoiceCatalog.Voice resolved) {
+        return resolved == null ? requested : resolved.id;
+    }
     /** Candidate smoke is serialized behind release/load; it can never create a second resident. */
     public String smokeTest(File dir, VoiceCatalog.Pack pack) throws InterruptedException {
         java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean cancelled=new java.util.concurrent.atomic.AtomicBoolean();
+        Object completionGate = new Object();
         final String[] result={"INCOMPATIBLE"};
         unloadThen(() -> {
             SherpaSynthesizer s=null;com.anisub.runtime.models.LoadLease pin=null;VoicePackManager manager=packs.forVoice(pack.voices.get(0).id,pack.language);
-            try { File espeak=EspeakData.prepare(espeakRoot,dir,pack);
-                if(manager==null)throw new java.io.IOException("missing manager");pin=manager.acquire();
+            try {
+                if(manager==null)throw new java.io.IOException("missing manager");
+                pin=manager.acquireForSmoke(dir);
+                String abi = ModelCompatibility.selectAbi(pin.version().manifest(), Build.SUPPORTED_ABIS);
+                ModelCompatibility.Result compatibility = ModelCompatibility.check(
+                        pin.version().manifest(), Build.VERSION.SDK_INT, abi, pack.engine, 1);
+                if (!compatibility.compatible()) throw new IllegalStateException("MODEL_INCOMPATIBLE");
+                File espeak=EspeakData.prepare(espeakRoot,dir,pack);
                 s=new SherpaSynthesizer(new File(dir,pack.model),new File(dir,pack.tokens),espeak,1,pack.voices.get(0).speakerId);
                 for(VoiceCatalog.Voice voice:pack.voices){
+                    if (cancelled.get()) return;
                     s.setSpeaker(voice.speakerId);
-                    float[] pcm=s.synthesize(warmUpText(pack.language),1f,()->false);
+                    float[] pcm=s.synthesize(warmUpText(pack.language),1f,cancelled::get);
                     if(pcm.length<=s.sampleRate()/10)throw new java.io.IOException("empty speaker audio");
                     android.util.Log.i("AniSub","voice_smoke pack="+pack.id+" sid="+voice.speakerId+" samples="+pcm.length+" rate="+s.sampleRate());
                 }
-                manager.markReady(pin);result[0]=null;
+                synchronized (completionGate) {
+                    if (cancelled.get()) return;
+                    manager.markReady(pin);result[0]=null;
+                }
             }catch(Throwable ignored){ /* never expose paths or native details */ }
             finally {if(s!=null)s.release();if(pin!=null)manager.release(pin);done.countDown();}
         });
-        done.await();return result[0];
+        if (!done.await(SMOKE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            synchronized (completionGate) { cancelled.set(true); }
+            return VoicePackManager.E_SMOKE_TIMEOUT;
+        }
+        return result[0];
     }
 
     public boolean prefetch(String id, String text, float speed) {
@@ -203,6 +267,24 @@ public final class AiSpeechEngine {
     public void retainOnly(Set<String> ids) {
         NarrationPipeline p; synchronized (this) { p = pipeline; }
         if (p != null) p.retainOnly(ids);
+    }
+    public boolean prepared(String id) {
+        NarrationPipeline p; synchronized (this) { p = pipeline; }
+        return p != null && p.prepared(id);
+    }
+    /** Synchronous provider state used when a control command races the main-looper callback. */
+    public boolean started(String id) {
+        NarrationPipeline p; synchronized (this) { p = pipeline; }
+        return p != null && p.started(id);
+    }
+    /** Retire the pipeline under its lock and report whether the provider had started this id. */
+    public boolean stopAndReportStarted(String id) {
+        NarrationPipeline p; synchronized (this) { p = pipeline; }
+        return p != null && p.stopAndReportStarted(id);
+    }
+    public String failure(String id) {
+        NarrationPipeline p; synchronized (this) { p = pipeline; }
+        return p == null ? null : p.failure(id);
     }
     public void stop() {
         NarrationPipeline p; synchronized (this) { p = pipeline; }
@@ -218,27 +300,81 @@ public final class AiSpeechEngine {
     /** Releases native resources; the lease is closed so the pack can be deleted/updated. */
     public void unload() {
         NarrationPipeline p; SherpaSynthesizer s; LoadLease l;VoicePackManager manager;
+        java.util.concurrent.atomic.AtomicBoolean cancellation;
         synchronized (this) {
             loadGeneration++;
+            cancellation = loadCancellation; loadCancellation = null;
             p = pipeline; s = synth; l = lease; pipeline = null; synth = null; lease = null; loadedPackVersion = null;
             loadedLanguage = null; loadedVoiceId=null; manager=loadedPacks;loadedPacks = null;
             state = State.IDLE; error = null; activeLang = null; activeVoice = null; activeSettings = null;
         }
+        if (cancellation != null) cancellation.set(true);
         main.removeCallbacks(idleUnload);
         if (p != null || s != null || l != null) {
             final NarrationPipeline fp = p; final SherpaSynthesizer fs = s; final LoadLease fl = l;
             if (fp != null) fp.stop();
             // Native release runs on the loader thread after any in-flight load finishes.
-            loader.execute(() -> { if (fp != null) fp.release(); if (fs != null) fs.release(); if (fl != null) manager.release(fl); });
+            Runnable releaseResources = () -> {
+                if (fp != null) fp.release();
+                if (fs != null) fs.release();
+                if (fl != null) manager.release(fl);
+            };
+            try {
+                loader.execute(releaseResources);
+            } catch (RejectedExecutionException closed) {
+                // A closed loader cannot retain the lease after unload detaches it. The resident
+                // objects are stopped above, so the same bounded cleanup is safe inline.
+                releaseResources.run();
+            }
         }
         notifyChanged();
     }
 
     /** Unloads, then runs {@code after} on the loader thread once the lease is closed. */
-    public void unloadThen(Runnable after) { unload(); loader.execute(after); }
+    public void unloadThen(Runnable after) {
+        if (after == null) throw new IllegalArgumentException("after");
+        unload();
+        try {
+            loader.execute(after);
+        } catch (RejectedExecutionException closed) {
+            // Smoke validation has a bounded latch; a closed loader must not strand its callback
+            // until the outer timeout. unload() already owns the release fallback.
+            after.run();
+        }
+    }
+
+    /**
+     * Retires this engine in order: invalidate/cancel, release native state, run the host
+     * replacement continuation, then stop the loader executor. The continuation is deliberately
+     * queued after {@link #unload()}'s release task so a caller may safely replace/delete the
+     * model store from it.
+     */
+    public void releaseThen(Runnable after) {
+        if (after == null) throw new IllegalArgumentException("after");
+        synchronized (this) {
+            if (retired) return;
+            retired = true;
+        }
+        unload();
+        Runnable retire = () -> {
+            // Mark the executor closed before posting the host continuation. The continuation may
+            // create a replacement engine immediately on the main thread.
+            loader.shutdown();
+            after.run();
+        };
+        try {
+            loader.execute(retire);
+        } catch (RejectedExecutionException closed) {
+            // The old executor is already closed; native cleanup was handled by unload(), so the
+            // host must still receive its bounded replacement/reset continuation.
+            retire.run();
+        }
+    }
 
     /** A short phrase in the pack's language (warm-up and post-install smoke test). */
     public static String warmUpText(String language) { return "en".equals(language) ? "Hello." : "Xin chào."; }
+    /** A native load is not ready until warm-up produced actual PCM. */
+    static boolean warmupAccepted(float[] pcm) { return pcm != null && pcm.length > 0; }
 
     private void notifyChanged() {
         final State s; final String e; synchronized (this) { s = state; e = error; }

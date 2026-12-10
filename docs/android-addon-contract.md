@@ -79,20 +79,30 @@ Session commands still need `session`, `revision`, `seq`, `positionMs`, `speed`,
   A new OPEN retries the load. The engine unloads after 60 s without an AI session.
 - CUES, PLAY, PAUSE, SEEK, STOP, EPISODE_CHANGE, SOURCE_CHANGE, PLAYBACK_SPEED, CLOSE: unchanged.
   CUES carry <=16 `{id,text,startMs,endMs,role}`, text <=512, `endMs=-1` unknown, annotation
-  skipped. In AI mode, cues without any letter or digit (e.g. "♪♪") are skipped.
+  skipped. ASS/SSA override blocks, HTML tags and subtitle line-break escapes are removed before
+  speech in both system and AI modes. In AI mode, cues without any letter or digit (e.g. "♪♪") are
+  skipped.
 
-**Speech events are unchanged**: `STARTED` (first PCM handed to AudioTrack), `FINISHED` (with
+**Speech events are unchanged**: `STARTED` (first PCM handed to AudioTrack; the owner UI bridge may
+also receive optional bounded `text`, at most 500 UTF-16 units), `FINISHED` (with
 `code:"CANCELLED"` / `"FAILED"` when applicable), `ERROR` with `code` (`EXPIRED`, `BACKPRESSURE`,
 `OUTSIDE_HORIZON`, `PROVIDER_FAILED`, `TIMEOUT`, ...), all with `session` / `revision` / `cueId`.
 AniBox keeps ducking the whole track on STARTED and restoring on FINISHED / ERROR / disconnect.
 
-AI behaviour: one inference worker; up to 2 queued cues prepared ahead of the active one; PCM via
+For a minor-2 timeline session, AniSub may additionally send `SYNC_HOLD` with the current
+`session`, `revision`, `cueId` and `reason:"SPEECH_NOT_READY"` while playback is running. AniBox
+pauses the media clock, retains the timeline cue, and resumes only after `PREROLL_READY`; this
+prevents a due subtitle from starting late when the selected voice cannot synthesize ahead fast
+enough. Older clients ignore this additive event and keep their existing bounded deadline behavior.
+
+AI behaviour: one inference worker; up to 8 queued cues prepared ahead of the active one; PCM via
 AudioTrack (USAGE_MEDIA / CONTENT_TYPE_SPEECH), no audio-focus request. PAUSE / SEEK / STOP /
 EPISODE / SOURCE / CLOSE retire everything; obsolete PCM never starts. Long text is split at
-punctuation or word boundaries without losing characters. When `endMs` is known the speed is
-auto-adjusted within x1.00-x1.15 of the user rate (never slower than it); unknown end uses the user
-rate. Watchdogs: 10 s without progress inside the pipeline, plus a per-cue cap (expected duration
-x2 + 15 s, at most 120 s).
+punctuation or word boundaries without losing characters. When `endMs` is known the speed keeps
+the user rate for a fitting slot, normally auto-adjusts within x0.95-x1.15 of that rate, and may
+reach a bounded absolute x1.8 ceiling for a dense slot so later cues are not serially delayed;
+unknown end uses the user rate. This does not truncate text. Watchdogs: 10 s without progress
+inside the pipeline, plus a per-cue cap (expected duration x2 + 15 s, at most 120 s).
 
 ## 3b. Minor 2 — translation into the voice language (ANISUB-004, AniSub 0.3.0)
 
@@ -116,6 +126,7 @@ ASS/HTML markup before speaking; a cue id already queued or held by the timeline
 | `voices` | `{"vi":V,"en":V}` | one entry per voice language |
 | `voices.<lang>.state` | `"ready"` / `"missing"` / `"downloading"` | verified pack installed / not installed (or failed) / downloading or verifying |
 | `voices.<lang>.id`, `version`, `sizeBytes` | string, string, number | catalog pack (`vi-vais1000-medium` 64,017,617 B; `en-ljspeech-medium` 64,400,101 B) |
+| `voices.<lang>.updateAvailable` | bool, optional | a newer compatible catalog version is available; omitted when false |
 | `voices.<lang>.doneBytes` | number | only while downloading (not a re-send trigger) |
 | `voices.<lang>.error` | string | last failure: NO_SPACE / NETWORK / CORRUPT / INCOMPATIBLE / STORAGE / IN_USE |
 | `voices.<lang>.voices` | `[{id,name}]` | voices of a READY pack (vi: `vais1000`, en: `ljspeech`) |
@@ -145,7 +156,7 @@ Admission (mode `"ai"`), in order; a refused OPEN gets an ERROR whose extra fiel
 3. engine unavailable -> **`TRANSLATE_UNAVAILABLE`** `{voiceLang, reason, language?}`.
 4. source not an ML Kit language -> **`TRANSLATE_UNAVAILABLE`** `{voiceLang, language, reason:"UNSUPPORTED_LANGUAGE"}`.
 5. a needed model is not installed:
-   - with **"Tự tải gói dịch khi cần"** on (AniSub setting, default ON; `settings` is not on the wire
+   - with **"Tự tải gói dịch khi cần"** on (AniSub setting, default OFF for new installs; `settings` is not on the wire
      in 0.3.0): OPEN is **accepted**; AniSub downloads the missing models one at a time through the
      system DownloadManager and sends **`TRANSLATE_MODEL_DOWNLOADING`** `{session, revision, language
      (being fetched), missing:[...], doneBytes, totalBytes (-1 unknown)}` about every 2 s while bytes
@@ -167,14 +178,15 @@ Admission (mode `"ai"`), in order; a refused OPEN gets an ERROR whose extra fiel
    `TRANSLATE_MODEL_MISSING` / `TRANSLATE_UNAVAILABLE` (same fields) follows and the cues fail with it
    (with the automatic download on, a missing detected-language model is downloaded as in step 5).
 
-**First run (owner 07-10-2026, "Tự tải ngay sau khi cài").** As soon as AniSub runs (AniBox binding the
-service, or the app opened), the default Vietnamese voice pack (`vi-vais1000-medium`, 64 MB, GitHub)
-and the Vietnamese ML Kit model (~30 MB, Google) download automatically, without a consent prompt,
-through the system DownloadManager; failures retry after 30 s, 2 min, 10 min, 30 min, then hourly.
-AniBox sees `voicePack.state` / `voices.vi.state` DOWNLOADING (with `doneBytes`) then READY, and
-`translate.models.vi` downloading then ready. The Vietnamese voice cannot be deleted in settings and is
-re-fetched if missing. The English voice stays a manual download: with `voiceLang:"en"` and no pack,
-OPEN gets `VOICE_PACK_MISSING {voiceLang:"en"}` and AniBox should say "tải giọng Anh trong Cài đặt AniSub".
+**First run.** Binding the service or opening AniSub does not start a network transfer. Voice packs are
+downloaded only after an explicit user confirmation in AniSub settings; each download shows its size,
+source and license, then verifies AniSub's pinned file digests before promotion. Translation models
+are managed by ML Kit through the system DownloadManager and are marked ready from the SDK completion
+result; they are not AniSub-pinned voice-pack assets. Their Android-TV production use remains subject
+to the provider/legal gate documented in the audit. AniBox sees `voicePack.state` /
+`voices.<lang>.state` and `translate.models.<lang>` progress while a confirmed download runs. With no
+ready pack, an AI OPEN returns `VOICE_PACK_MISSING` and AniBox should offer to open AniSub settings.
+Automatic source-model download remains an opt-in setting and is off by default.
 
 Translation failures during a session are per cue: ERROR `{code, cueId}` with
 `TRANSLATE_MODEL_MISSING` / `TRANSLATE_UNAVAILABLE` (fatal for the pair: every pending cue fails at

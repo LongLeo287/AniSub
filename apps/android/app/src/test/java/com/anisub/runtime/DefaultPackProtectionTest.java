@@ -80,4 +80,11 @@ public class DefaultPackProtectionTest {
         assertFalse(AiSpeechEngine.reusable(AiSpeechEngine.State.IDLE, null, null, null, "vi", "vais1000", loaded));
         assertFalse(AiSpeechEngine.reusable(AiSpeechEngine.State.FAILED, "vi", "vais1000", loaded, "vi", "vais1000", loaded));
     }
+
+    @Test public void defaultVoiceResolutionReportsTheCatalogVoiceId() throws Exception {
+        VoiceCatalog.Pack pack = catalog().defaultPack();
+        assertEquals("vais1000", AiSpeechEngine.resolvedVoiceId(null, pack.voice(null)));
+        assertEquals("vais1000", AiSpeechEngine.resolvedVoiceId("vais1000", pack.voice("vais1000")));
+        assertNull(AiSpeechEngine.resolvedVoiceId(null, null));
+    }
 }

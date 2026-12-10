@@ -45,7 +45,7 @@ public final class OpenRules {
         boolean modelReady(String lang);
         /** On-device language identification is available for "und". */
         boolean detectAvailable();
-        /** "Tự tải gói dịch khi cần" is on (default). */
+        /** "Tự tải gói dịch khi cần" is on; new installs default to off in RuntimeHost. */
         boolean autoDownloadModels();
         /** A model could be downloaded automatically now (engine usable, enough free space). */
         boolean canAutoDownload();

@@ -11,6 +11,8 @@ import java.util.List;
  */
 public final class CueIntake {
     public static final long HORIZON_MS = 5000;
+    /** Paused startup may admit a bounded translation/TTS window, never the whole timeline. */
+    public static final long PREROLL_HORIZON_MS = 90_000;
     public enum Route { TIMELINE, QUEUE, DUPLICATE }
 
     private final RecentCueIds seen;
@@ -37,9 +39,37 @@ public final class CueIntake {
      * snapshot this epoch; returned cues are marked seen. Missed ones go to {@code expired}.
      */
     public void promote(long nowMs, int room, List<CueTimeline.Entry> due, List<CueTimeline.Entry> expired) {
-        if (room <= 0) { timeline.collect(nowMs, HORIZON_MS, 0, new ArrayList<CueTimeline.Entry>(), expired); return; }
+        promoteInternal(nowMs, room, due, expired, false);
+    }
+
+    /** Timeline mode: retain current-epoch cues while their subtitle window is still active. */
+    public void promoteLate(long nowMs, int room, List<CueTimeline.Entry> due, List<CueTimeline.Entry> expired) {
+        promoteLate(nowMs, HORIZON_MS, room, due, expired);
+    }
+
+    /** Timeline promotion with an explicit bounded horizon for startup preroll. */
+    public void promoteLate(long nowMs, long horizonMs, int room,
+            List<CueTimeline.Entry> due, List<CueTimeline.Entry> expired) {
+        if (horizonMs < 0) throw new IllegalArgumentException("horizonMs");
+        promoteInternal(nowMs, horizonMs, room, due, expired, true);
+    }
+
+    private void promoteInternal(long nowMs, int room, List<CueTimeline.Entry> due,
+            List<CueTimeline.Entry> expired, boolean retainLate) {
+        promoteInternal(nowMs, HORIZON_MS, room, due, expired, retainLate);
+    }
+
+    private void promoteInternal(long nowMs, long horizonMs, int room,
+            List<CueTimeline.Entry> due, List<CueTimeline.Entry> expired, boolean retainLate) {
+        if (room <= 0) {
+            List<CueTimeline.Entry> ignored = new ArrayList<>();
+            if (retainLate) timeline.collectLate(nowMs, horizonMs, 0, ignored, expired);
+            else timeline.collect(nowMs, horizonMs, 0, ignored, expired);
+            return;
+        }
         List<CueTimeline.Entry> raw = new ArrayList<>();
-        timeline.collect(nowMs, HORIZON_MS, room, raw, expired);
+        if (retainLate) timeline.collectLate(nowMs, horizonMs, room, raw, expired);
+        else timeline.collect(nowMs, horizonMs, room, raw, expired);
         for (CueTimeline.Entry e : raw) {
             if (seen.contains(e.id)) continue;
             seen.add(e.id);

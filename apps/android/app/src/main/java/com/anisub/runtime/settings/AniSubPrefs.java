@@ -132,8 +132,8 @@ public final class AniSubPrefs {
     /** "Tự động dịch": translate a softsub in another language (off = such an OPEN is refused). */
     public boolean autoTranslate() { return !"false".equals(store.getString("autoTranslate", "true")); }
     public void setAutoTranslate(boolean on) { store.putString("autoTranslate", Boolean.toString(on)); }
-    /** "Tự tải gói dịch khi cần": download a missing translation model automatically (off = consent in settings). */
-    public boolean autoDownloadModels() { return !"false".equals(store.getString("autoDownloadModels", "true")); }
+    /** "Tự tải gói dịch khi cần": download a missing translation model automatically (explicit opt-in). */
+    public boolean autoDownloadModels() { return !"false".equals(store.getString("autoDownloadModels", "false")); }
     public void setAutoDownloadModels(boolean on) { store.putString("autoDownloadModels", Boolean.toString(on)); }
 
     // ---------------------------------------------------------------- first run

@@ -21,7 +21,7 @@ public final class VoiceCatalog {
     public static final int SCHEMA = 1;
     public static final int MAX_TEXT_UNITS = 256 * 1024, MAX_BYTES = 1024 * 1024, MAX_VOICES = 64;
     public static final Set<String> ALLOWED_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")));
+            "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "huggingface.co")));
     public static final long MAX_PACK_BYTES = 512L << 20;
     /** Voice languages a pack may speak (protocol minor 2 voiceLang). */
     public static final Set<String> LANGUAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("vi", "en")));

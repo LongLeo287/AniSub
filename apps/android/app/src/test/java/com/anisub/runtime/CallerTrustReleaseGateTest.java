@@ -96,4 +96,37 @@ public class CallerTrustReleaseGateTest {
         // The debug AniBox is for debug builds of AniSub only; a release AniSub never lists it.
         assertFalse(CallerPolicy.clientPackages(false).contains("com.anibox.tv.debug"));
     }
+
+    private static boolean ownerTrusts(int sendingUid, int ownerUid, String ownerPackage,
+            final Map<Integer, String[]> packagesByUid, final Set<String> sameSignerAsAniSub) {
+        return CallerPolicy.trustedOwner(sendingUid, ownerUid, ownerPackage, new CallerPolicy.Packages() {
+            public String[] packagesForUid(int uid) { return packagesByUid.get(uid); }
+            public boolean sameSignerAsSelf(String packageName) { return sameSignerAsAniSub.contains(packageName); }
+        });
+    }
+
+    @Test public void theAniSubOwnerMayUseItsOwnInternalBridge() {
+        assertTrue(ownerTrusts(10001, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.anisub.runtime"}), signers("com.anisub.runtime")));
+    }
+
+    @Test public void ownerBridgeRejectsForeignUidSharedUidAndForeignPackage() {
+        assertFalse("foreign uid", ownerTrusts(10002, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.anisub.runtime"}, 10002, new String[]{"com.anisub.runtime"}), signers("com.anisub.runtime")));
+        assertFalse("shared uid", ownerTrusts(10001, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.anisub.runtime", "com.other.app"}), signers("com.anisub.runtime")));
+        assertFalse("foreign package", ownerTrusts(10001, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.other.app"}), signers("com.other.app")));
+    }
+
+    @Test public void ownerBridgeRejectsForeignCertificateAndMalformedOwnerIdentity() {
+        assertFalse(ownerTrusts(10001, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.anisub.runtime"}), signers()));
+        assertFalse(ownerTrusts(10001, 10001, "com.anisub.runtime ",
+                uids(10001, new String[]{"com.anisub.runtime"}), signers("com.anisub.runtime")));
+        assertFalse(ownerTrusts(-1, 10001, "com.anisub.runtime",
+                uids(10001, new String[]{"com.anisub.runtime"}), signers("com.anisub.runtime")));
+        assertFalse(ownerTrusts(10001, 10001, null,
+                uids(10001, new String[]{"com.anisub.runtime"}), signers("com.anisub.runtime")));
+    }
 }

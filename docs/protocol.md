@@ -1,5 +1,13 @@
 # AniSub semantic protocol draft v1
 
+> **Current-state reconciliation — 2026-12-03:** Sections describing the
+> earlier test-only system-TTS Messenger are historical. The current Android
+> addon contract is major 1/minor 2 and is documented normatively in
+> [android-addon-contract.md](android-addon-contract.md), including AI voice,
+> translation and timeline behavior. This draft remains the semantic target
+> for future transport work; it must not override the current Android contract
+> or source implementation.
+
 Status: proposed semantic contract. No AIDL or interoperable implementation of this semantic
 draft exists yet. A separate authenticated Android Messenger major 1 test transport exists;
 its version number does not establish wire compatibility with this draft.

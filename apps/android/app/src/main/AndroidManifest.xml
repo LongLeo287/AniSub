@@ -8,6 +8,8 @@
          DownloadManager and are verified inside AniSub; ML Kit may contact Google (installation id, app
          and device info — never subtitle text). Usage telemetry stays removed (below). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- Voice-pack downloads run hidden in the download provider's cache (copied, verified, removed). -->
     <uses-permission android:name="android.permission.DOWNLOAD_WITHOUT_NOTIFICATION" />
     <!-- Kept defined for compatibility, but NOT required by the service or activity: AniBox is
@@ -29,9 +31,14 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+        <!-- Explicit owner-only GPUI surface. NativeActivity loads libanisub_gpui from this APK. -->
+        <activity android:name="android.app.NativeActivity" android:exported="false">
+            <meta-data android:name="android.app.lib_name" android:value="anisub_gpui" />
+        </activity>
         <!-- Intentionally no android:permission (see the install-order note above). Every message is
              authorized in AniSubService before its Bundle is read. -->
-        <service android:name=".AniSubService" android:exported="true" tools:ignore="ExportedService" />
+        <service android:name=".AniSubService" android:exported="true"
+            android:foregroundServiceType="mediaProjection" tools:ignore="ExportedService" />
 
         <!-- ANISUB-004 (ML Kit Translate + language-id): no usage telemetry. Without its backend discovery
              service Firebase datatransport has no "cct" (Clearcut) backend to upload ML Kit's usage logs to;

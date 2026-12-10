@@ -31,7 +31,12 @@ function run(exe, argv) {
 }
 
 const apk = resolve(apkPath);
-const certs = run(tool('apksigner'), ['verify', '--print-certs', apk]);
+const certs = run(tool('apksigner'), ['verify', '--verbose', '--print-certs', apk]);
+for (const scheme of ['v1', 'v2']) {
+  if (!new RegExp(`Verified using ${scheme} scheme.*: true`).test(certs)) {
+    throw new Error(`APK must verify using Android ${scheme} signing`);
+  }
+}
 const signers = [...certs.matchAll(/Signer #(\d+) certificate SHA-256 digest: ([0-9a-f]{64})/g)];
 if (signers.length !== 1) throw new Error(`Expected exactly one signer, found ${signers.length}`);
 const badging = run(tool('aapt2'), ['dump', 'badging', apk]);

@@ -55,6 +55,35 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     public interface IdentifyCallback { void done(String language, boolean assumed); }
     public interface Done { void done(boolean ok); }
 
+    /** Rejects provider snapshots that started before a newer refresh or model mutation. */
+    static final class ReconciliationGate {
+        static final class Token {
+            private final long refreshGeneration, mutationGeneration;
+            Token(long refreshGeneration, long mutationGeneration) {
+                this.refreshGeneration = refreshGeneration;
+                this.mutationGeneration = mutationGeneration;
+            }
+        }
+        private long refreshGeneration, mutationGeneration;
+        synchronized Token beginRefresh() {
+            return new Token(++refreshGeneration, mutationGeneration);
+        }
+        synchronized Token beginMutation() {
+            return new Token(refreshGeneration, ++mutationGeneration);
+        }
+        synchronized void mutated() { mutationGeneration++; }
+        synchronized boolean accepts(Token token) {
+            return token != null && token.refreshGeneration == refreshGeneration
+                    && token.mutationGeneration == mutationGeneration;
+        }
+        /** Atomically admits a current mutation callback and retires its token. */
+        synchronized boolean acceptAndMutate(Token token) {
+            if (!accepts(token)) return false;
+            mutationGeneration++;
+            return true;
+        }
+    }
+
     private final Context app;
     private final Runnable changed;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -64,6 +93,9 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     });
     private final Object initLock = new Object(), stateLock = new Object();
     private final Set<String> downloaded = new HashSet<>(), downloading = new HashSet<>();
+    private final Set<String> modelHints = new HashSet<>();
+    private final ReconciliationGate reconciliation = new ReconciliationGate();
+    private boolean deleteInFlight;
     private final String reason;
     private final SharedPreferences prefs;
     private volatile boolean initialised, nativeFailed, detectFailed;
@@ -77,9 +109,10 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
         app = context.getApplicationContext();
         this.changed = changed;
         reason = downloadProblem(app);
-        // Last known installed models (only AniSub downloads/deletes them): no ML Kit call at start.
+        // Persisted names are display hints, never proof that ML Kit still has the model.
+        // Non-English models stay MISSING until refresh or a successful download confirms them.
         prefs = app.getSharedPreferences("anisub", Context.MODE_PRIVATE);
-        for (String l : prefs.getString(PREF_MODELS, "").split(",")) if (LanguageTags.translatable(l)) downloaded.add(l);
+        for (String l : prefs.getString(PREF_MODELS, "").split(",")) if (LanguageTags.translatable(l)) modelHints.add(l);
     }
 
     /** Null when the system DownloadManager (the provider ML Kit downloads models with) is usable. */
@@ -126,7 +159,7 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     public Map<String, String> models() {
         Map<String, String> out = new LinkedHashMap<>();
         Set<String> extra;
-        synchronized (stateLock) { extra = new HashSet<>(downloaded); extra.addAll(downloading); }
+        synchronized (stateLock) { extra = new HashSet<>(modelHints); extra.addAll(downloaded); extra.addAll(downloading); }
         for (String l : LanguageTags.OFFERED) out.put(l, state(l));
         for (String l : extra) if (!out.containsKey(l)) out.put(l, state(l));
         return out;
@@ -145,14 +178,17 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     /** Re-reads the installed models from ML Kit (asynchronous). */
     public void refresh() {
         if (!available()) return;
+        final ReconciliationGate.Token token = reconciliation.beginRefresh();
         work.execute(() -> {
             initialise();
             if (nativeFailed) { main.post(changed); return; }
             try {
                 RemoteModelManager.getInstance().getDownloadedModels(TranslateRemoteModel.class).addOnCompleteListener(main::post, task -> {
+                    if (!reconciliation.accepts(token)) return;
                     if (task.isSuccessful() && task.getResult() != null) {
                         synchronized (stateLock) {
                             downloaded.clear();
+                            modelHints.clear();
                             for (TranslateRemoteModel m : task.getResult()) downloaded.add(m.getLanguage());
                         }
                         persist();
@@ -164,38 +200,51 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     }
 
     /**
-     * Downloads one model (ML Kit -> system DownloadManager). The caller decides whether this needs the
-     * user's consent (settings dialog) or is automatic (the default Vietnamese model at first run, a
-     * source model an OPEN needs while "Tự tải gói dịch khi cần" is on). One at a time. Main thread.
+     * Downloads one model (ML Kit -> system DownloadManager). The caller decides whether this follows
+     * an explicit settings confirmation or the user's opt-in "Tự tải gói dịch khi cần" setting. One at
+     * a time. Main thread.
      */
     public boolean download(String lang, Done done) {
         if (!available() || !LanguageTags.translatable(lang) || LanguageTags.EN.equals(lang)) return false;
+        final ReconciliationGate.Token token;
         synchronized (stateLock) {
-            if (!downloading.isEmpty() || downloaded.contains(lang)) return false;
+            if (!downloading.isEmpty() || deleteInFlight || downloaded.contains(lang)) return false;
+            token = reconciliation.beginMutation();
             downloading.add(lang); lastDownloadError = null;
         }
         changed.run();
-        work.execute(() -> {
-            initialise();
-            try {
-                RemoteModelManager.getInstance().download(new TranslateRemoteModel.Builder(lang).build(), new DownloadConditions.Builder().build())
-                        .addOnCompleteListener(main::post, task -> {
-                            synchronized (stateLock) {
-                                downloading.remove(lang);
-                                if (task.isSuccessful()) downloaded.add(lang); else lastDownloadError = errorName(task.getException());
-                            }
-                            persist();
-                            changed.run();
-                            if (done != null) done.done(task.isSuccessful());
-                        });
-            } catch (RuntimeException e) {
-                main.post(() -> {
-                    synchronized (stateLock) { downloading.remove(lang); lastDownloadError = "FAILED"; }
-                    changed.run();
-                    if (done != null) done.done(false);
-                });
-            }
-        });
+        try {
+            work.execute(() -> {
+                initialise();
+                try {
+                    RemoteModelManager.getInstance().download(new TranslateRemoteModel.Builder(lang).build(), new DownloadConditions.Builder().build())
+                            .addOnCompleteListener(main::post, task -> {
+                                boolean accepted = reconciliation.acceptAndMutate(token);
+                                synchronized (stateLock) {
+                                    downloading.remove(lang);
+                                    if (accepted) {
+                                        if (task.isSuccessful()) downloaded.add(lang);
+                                        else lastDownloadError = errorName(task.getException());
+                                    }
+                                }
+                                if (accepted) persist();
+                                changed.run();
+                                if (done != null) done.done(accepted && task.isSuccessful());
+                            });
+                } catch (RuntimeException e) {
+                    main.post(() -> {
+                        synchronized (stateLock) { downloading.remove(lang); lastDownloadError = "FAILED"; }
+                        changed.run();
+                        if (done != null) done.done(false);
+                    });
+                }
+            });
+        } catch (RuntimeException e) {
+            synchronized (stateLock) { downloading.remove(lang); lastDownloadError = "FAILED"; }
+            changed.run();
+            if (done != null) main.post(() -> done.done(false));
+            return false;
+        }
         return true;
     }
 
@@ -228,24 +277,49 @@ public final class MlKitTranslation implements TranslationScheduler.Translator {
     /** Deletes one model, including the files ML Kit leaves behind (asynchronous). Main thread. */
     public void delete(String lang, Done done) {
         if (!available() || LanguageTags.EN.equals(lang)) { if (done != null) done.done(false); return; }
-        work.execute(() -> {
-            initialise();
-            closeClientOnWork();
-            try {
-                RemoteModelManager.getInstance().deleteDownloadedModel(new TranslateRemoteModel.Builder(lang).build())
-                        .addOnCompleteListener(work, task -> {
-                            // ML Kit 17.0.3 reports the model gone but leaves part of its files (35 MB of
-                            // en_vi + en_ja seen on the emulator): free the space the user asked to free.
-                            removeLeftovers(lang);
-                            main.post(() -> {
-                                synchronized (stateLock) { downloaded.remove(lang); }
-                                persist();
-                                changed.run();
-                                if (done != null) done.done(task.isSuccessful());
+        final ReconciliationGate.Token token;
+        synchronized (stateLock) {
+            if (!downloading.isEmpty() || deleteInFlight) { if (done != null) done.done(false); return; }
+            deleteInFlight = true;
+            token = reconciliation.beginMutation();
+        }
+        try {
+            work.execute(() -> {
+                initialise();
+                closeClientOnWork();
+                try {
+                    RemoteModelManager.getInstance().deleteDownloadedModel(new TranslateRemoteModel.Builder(lang).build())
+                            .addOnCompleteListener(work, task -> {
+                                boolean accepted = false;
+                                if (task.isSuccessful()) {
+                                    synchronized (stateLock) {
+                                        if (reconciliation.accepts(token)) {
+                                            // Keep the generation check and local deletion
+                                            // atomic with a newer download's mutation.
+                                            removeLeftovers(lang);
+                                            reconciliation.mutated();
+                                            downloaded.remove(lang); modelHints.remove(lang);
+                                            accepted = true;
+                                        }
+                                    }
+                                }
+                                synchronized (stateLock) { deleteInFlight = false; }
+                                final boolean result = accepted;
+                                main.post(() -> {
+                                    if (result) persist();
+                                    changed.run();
+                                    if (done != null) done.done(result);
+                                });
                             });
-                        });
-            } catch (RuntimeException e) { main.post(() -> { if (done != null) done.done(false); }); }
-        });
+                } catch (RuntimeException e) {
+                    synchronized (stateLock) { deleteInFlight = false; }
+                    main.post(() -> { if (done != null) done.done(false); });
+                }
+            });
+        } catch (RuntimeException e) {
+            synchronized (stateLock) { deleteInFlight = false; }
+            main.post(() -> { if (done != null) done.done(false); });
+        }
     }
 
     /** Bytes ML Kit keeps for {@code lang} (0 when none). Not on the main thread. */

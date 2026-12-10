@@ -17,6 +17,24 @@ public class ModelStoreTest {
         return new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
                 new IntegrityVerifier(), () -> now, faults);
     }
+
+    @Test public void redirectedRootIsRejected() throws Exception {
+        File outside = temp.newFolder("outside-root");
+        File parent = temp.newFolder("root-parent");
+        File link = new File(parent, "voices");
+        boolean linked = false;
+        try { Files.createSymbolicLink(link.toPath(), outside.toPath()); linked = true; }
+        catch (IOException | UnsupportedOperationException ex) {
+            if (System.getProperty("os.name").startsWith("Windows")) {
+                Process p = new ProcessBuilder("cmd", "/c", "mklink", "/J", link.getPath(), outside.getPath()).start();
+                assertEquals("root junction fixture creation", 0, p.waitFor());
+                linked = true;
+            } else throw ex;
+        }
+        assertTrue(linked);
+        try { store(link, p -> {}); fail("redirected root must be rejected"); }
+        catch (ModelStore.StoreException ex) { assertEquals(RuntimeError.MODEL_CORRUPT, ex.error()); }
+    }
     private ModelManifest manifest(String id, String version, byte[] data) throws Exception {
         return new ModelManifest.Builder(id, version).assets(Arrays.asList(new ModelManifest.Asset(
                 "weights.bin", data.length, hex(MessageDigest.getInstance("SHA-256").digest(data)),
@@ -39,6 +57,225 @@ public class ModelStoreTest {
         catch (ModelStore.StoreException ex) { assertEquals(error, ex.error()); }
     }
     private interface IOCall { void run() throws Exception; }
+
+    private ModelStore.FileOps freeSpace(long[] free) {
+        ModelStore.LocalFileOps local = new ModelStore.LocalFileOps();
+        return new ModelStore.FileOps() {
+            public void rename(File from, File to) throws IOException { local.rename(from, to); }
+            public void sync(FileOutputStream out) throws IOException { local.sync(out); }
+            public void delete(File file) throws IOException { local.delete(file); }
+            public long usableSpace(File file) { return free[0]; }
+        };
+    }
+
+    @Test public void removalBelowFreeReservePreservesLeasesAndRollback() throws Exception {
+        File root = temp.newFolder("low-space-removal"); long[] free = {Long.MAX_VALUE};
+        ModelStore store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, p -> {}, freeSpace(free));
+        ModelVersion first = install(store, "voice", "v1");
+        try (LoadLease lease = store.acquire(first)) { store.markReady(lease); }
+        store.unload(first);
+        ModelVersion second = install(store, "voice", "v2");
+        LoadLease lease = store.acquire(second); store.markReady(lease);
+        File candidate = store.createStage(); put(candidate, new byte[]{1, 2, 3});
+
+        free[0] = 4096;
+        assertTrue(free[0] < StorageBudget.FREE_RESERVE);
+        assertEquals(RemovalResult.MODEL_IN_USE, store.remove(second));
+        assertTrue(new File(second.directory(), "weights.bin").isFile());
+        assertFalse(store.canReserve(1));
+        denied(RuntimeError.BACKPRESSURE, () -> store.createStage());
+        denied(RuntimeError.BACKPRESSURE, () -> store.install(candidate, manifest("voice", "v3", new byte[]{1, 2, 3})));
+        assertTrue(candidate.isDirectory());
+        lease.close();
+
+        assertEquals(RemovalResult.REMOVED, store.remove(second));
+        assertFalse(second.directory().exists());
+        assertNull(store.registry().find("voice", "v2"));
+        assertEquals("v1", store.registry().lastKnownGood("voice").manifest().version);
+        assertNull(store.registry().rollbackCandidate("voice"));
+        ModelStore restarted = store(root, p -> {});
+        assertNull(restarted.registry().find("voice", "v2"));
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+        assertTrue(new IntegrityVerifier().verify(first.directory(), first.manifest()).isValid());
+    }
+
+    @Test public void removalWithoutMetadataSpacePreservesModelAndCanRetryAtExactBoundary() throws Exception {
+        File root = temp.newFolder("metadata-space-removal"); long[] free = {Long.MAX_VALUE};
+        ModelStore store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, p -> {}, freeSpace(free));
+        ModelVersion version = install(store, "voice", "v1");
+        try (LoadLease lease = store.acquire(version)) { store.markReady(lease); }
+        byte[] registry = Files.readAllBytes(new File(root, "registry.0").toPath());
+        byte[] rollback = Files.readAllBytes(new File(root, "rollback.0").toPath());
+        long before = treeBytes(root);
+        // Empty registry: 16-byte payload + 40-byte envelope; rollback: 12 + 40.
+        // The rollback target is deleted before registry.tmp is written, so the
+        // actual peak is max(52, 56), not their sum.
+        free[0] = 55;
+        denied(RuntimeError.BACKPRESSURE, () -> store.remove(version));
+        assertEquals(before, treeBytes(root));
+        assertArrayEquals(registry, Files.readAllBytes(new File(root, "registry.0").toPath()));
+        assertArrayEquals(rollback, Files.readAllBytes(new File(root, "rollback.0").toPath()));
+        assertFalse(new File(root, "registry.tmp").exists());
+        assertFalse(new File(root, "rollback.tmp").exists());
+        assertNotNull(store.registry().find("voice", "v1"));
+        assertNotNull(store.registry().lastKnownGood("voice"));
+        assertTrue(new IntegrityVerifier().verify(version.directory(), version.manifest()).isValid());
+        assertNotNull(store(root, p -> {}).registry().lastKnownGood("voice"));
+
+        free[0] = 56;
+        assertEquals(RemovalResult.REMOVED, store.remove(version));
+        assertFalse(version.directory().exists());
+        assertNull(store(root, p -> {}).registry().find("voice", "v1"));
+    }
+
+    @Test public void recoveredQuarantineIsCommittedBeforeLaterFailedRemoval() throws Exception {
+        File root = temp.newFolder("quarantine-two-restarts"); ModelStore base = store(root, p -> {});
+        ModelVersion first = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(first)) { base.markReady(lease); }
+        base.unload(first);
+        ModelVersion second = install(base, "voice", "v2");
+        try (LoadLease lease = base.acquire(second)) { base.markReady(lease); }
+
+        ModelStore firstCrash = store(root, point -> {
+            if ("BEFORE_REGISTRY_RENAME".equals(point)) throw new IOException("quarantine crash");
+        });
+        try { firstCrash.markCorrupt(second); fail("first quarantine transaction must fault"); }
+        catch (IOException expected) { assertEquals("quarantine crash", expected.getMessage()); }
+
+        ModelStore afterRecovery = store(root, p -> {});
+        ModelVersion quarantined = afterRecovery.registry().find("voice", "v2");
+        assertEquals(ModelVersion.State.CORRUPT, quarantined.state());
+        assertEquals("v1", afterRecovery.registry().lastKnownGood("voice").manifest().version);
+        assertNull(afterRecovery.registry().rollbackCandidate("voice"));
+        assertFalse("recovered staging record must be committed", new File(root, "registry.tmp").exists());
+
+        ModelStore secondCrash = store(root, point -> {
+            if ("BEFORE_REGISTRY_RENAME".equals(point)) throw new IOException("removal crash");
+        });
+        try { secondCrash.remove(quarantined); fail("later removal transaction must fault"); }
+        catch (IOException expected) { assertEquals("removal crash", expected.getMessage()); }
+
+        ModelStore afterSecondRestart = store(root, p -> {});
+        ModelVersion stillQuarantined = afterSecondRestart.registry().find("voice", "v2");
+        assertNotNull("committed quarantine must win over failed later removal", stillQuarantined);
+        assertEquals(ModelVersion.State.CORRUPT, stillQuarantined.state());
+        assertEquals("v1", afterSecondRestart.registry().lastKnownGood("voice").manifest().version);
+        assertNull(afterSecondRestart.registry().rollbackCandidate("voice"));
+    }
+
+    @Test public void sameInstanceRecoversStagedQuarantineBeforeSecondFault() throws Exception {
+        File root = temp.newFolder("quarantine-same-instance"); ModelStore base = store(root, p -> {});
+        ModelVersion first = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(first)) { base.markReady(lease); }
+        base.unload(first);
+        ModelVersion second = install(base, "voice", "v2");
+        try (LoadLease lease = base.acquire(second)) { base.markReady(lease); }
+
+        final String[] fault = {"quarantine crash"};
+        ModelStore sameInstance = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, point -> {
+                    if ("BEFORE_REGISTRY_RENAME".equals(point)) {
+                        String message = fault[0];
+                        fault[0] = "removal crash";
+                        throw new IOException(message);
+                    }
+                });
+        try { sameInstance.markCorrupt(second); fail("first transaction must fault"); }
+        catch (IOException expected) { assertEquals("quarantine crash", expected.getMessage()); }
+        assertEquals(ModelVersion.State.CORRUPT, sameInstance.registry().find("voice", "v2").state());
+        assertTrue(new File(root, "registry.tmp").isFile());
+
+        try { sameInstance.remove(sameInstance.registry().find("voice", "v2")); fail("second transaction must fault"); }
+        catch (IOException expected) { assertEquals("removal crash", expected.getMessage()); }
+
+        ModelStore restarted = store(root, p -> {});
+        ModelVersion quarantined = restarted.registry().find("voice", "v2");
+        assertNotNull("same-instance recovery must survive restart", quarantined);
+        assertEquals(ModelVersion.State.CORRUPT, quarantined.state());
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+        assertNull(restarted.registry().rollbackCandidate("voice"));
+    }
+
+    @Test public void sameInstancePromotionFailureLeavesStagedQuarantineUntouched() throws Exception {
+        File root = temp.newFolder("quarantine-promotion-fault"); ModelStore base = store(root, p -> {});
+        ModelVersion first = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(first)) { base.markReady(lease); }
+        base.unload(first);
+        ModelVersion second = install(base, "voice", "v2");
+        try (LoadLease lease = base.acquire(second)) { base.markReady(lease); }
+
+        ModelStore.LocalFileOps local = new ModelStore.LocalFileOps(); final boolean[] failPromotion = {false};
+        ModelStore.FileOps faultingFs = new ModelStore.FileOps() {
+            public void rename(File from, File to) throws IOException {
+                if (failPromotion[0] && "registry.tmp".equals(from.getName())) throw new IOException("promotion fault");
+                local.rename(from, to);
+            }
+            public void sync(FileOutputStream out) throws IOException { local.sync(out); }
+            public void delete(File file) throws IOException { local.delete(file); }
+            public long usableSpace(File file) { return Long.MAX_VALUE; }
+        };
+        final boolean[] failQuarantine = {true};
+        ModelStore sameInstance = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, point -> {
+                    if (failQuarantine[0] && "BEFORE_REGISTRY_RENAME".equals(point)) {
+                        failQuarantine[0] = false; throw new IOException("quarantine crash");
+                    }
+                }, faultingFs);
+        try { sameInstance.markCorrupt(second); fail("first transaction must fault"); }
+        catch (IOException expected) { assertEquals("quarantine crash", expected.getMessage()); }
+        byte[] staged = Files.readAllBytes(new File(root, "registry.tmp").toPath());
+        failPromotion[0] = true;
+        try { sameInstance.remove(sameInstance.registry().find("voice", "v2")); fail("promotion must fail closed"); }
+        catch (IOException expected) { assertEquals("promotion fault", expected.getMessage()); }
+        assertArrayEquals("promotion failure must not truncate staged quarantine", staged,
+                Files.readAllBytes(new File(root, "registry.tmp").toPath()));
+
+        ModelStore restarted = store(root, p -> {});
+        assertEquals(ModelVersion.State.CORRUPT, restarted.registry().find("voice", "v2").state());
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+    }
+
+    @Test public void lowSpaceRemovalStillRequiresQuotaAndExactOwnership() throws Exception {
+        File root = temp.newFolder("removal-safety"); long[] free = {Long.MAX_VALUE};
+        ModelStore store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, p -> {}, freeSpace(free));
+        ModelVersion version = install(store, "voice", "v1");
+        free[0] = 4096;
+        fillTo(root, StorageBudget.DEFAULT_QUOTA - 1);
+        denied(RuntimeError.BACKPRESSURE, () -> store.remove(version));
+        assertNotNull(store.registry().find("voice", "v1"));
+        assertTrue(new IntegrityVerifier().verify(version.directory(), version.manifest()).isValid());
+        fillTo(root, 4096);
+        File owner = new File(version.directory().getParentFile(), version.directory().getName() + ".owner");
+        assertTrue(owner.delete());
+        denied(RuntimeError.MODEL_CORRUPT, () -> store.remove(version));
+        assertNotNull(store.registry().find("voice", "v1"));
+        assertTrue(new File(version.directory(), "weights.bin").isFile());
+    }
+
+    @Test public void lowSpaceRemovalMetadataFaultPreservesPayloadAcrossRestart() throws Exception {
+        for (String checkpoint : new String[]{"AFTER_ROLLBACK_SYNC", "BEFORE_ROLLBACK_RENAME",
+                "AFTER_REGISTRY_SYNC", "BEFORE_REGISTRY_RENAME"}) {
+            File root = temp.newFolder("removal-" + checkpoint);
+            ModelStore base = store(root, p -> {});
+            ModelVersion version = install(base, "voice", "v1");
+            try (LoadLease lease = base.acquire(version)) { base.markReady(lease); }
+            ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                    new IntegrityVerifier(), () -> now, p -> {
+                        if (checkpoint.equals(p)) throw new IOException(checkpoint);
+                    }, freeSpace(new long[]{4096}));
+            try { faulted.remove(version); fail("metadata fault must abort removal"); }
+            catch (IOException expected) { assertEquals(checkpoint, expected.getMessage()); }
+            assertNotNull(faulted.registry().find("voice", "v1"));
+            ModelStore restarted = store(root, p -> {});
+            assertNotNull(restarted.registry().lastKnownGood("voice"));
+            assertTrue(new IntegrityVerifier().verify(version.directory(), version.manifest()).isValid());
+            assertEquals(RemovalResult.REMOVED, restarted.remove(version));
+            assertNull(store(root, p -> {}).registry().find("voice", "v1"));
+        }
+    }
 
     @Test public void relativeRegisteredAndLeasedPathsCannotBeReclaimed() throws Exception {
         File root = temp.newFolder("relative-store"); ModelStore store = store(root, p -> {});
@@ -113,6 +350,104 @@ public class ModelStoreTest {
         assertTrue(linked);
         denied(RuntimeError.MODEL_CORRUPT, () -> store.install(stage, manifest("foreign", "v1", new byte[]{9})));
         assertTrue(new File(unrelated, "weights.bin").exists());
+    }
+
+    @Test public void promotedVersionKeepsAndRecoversPersistedRollbackCandidate() throws Exception {
+        File root = temp.newFolder("rollback-store"); ModelStore store = store(root, p -> {});
+        ModelVersion first = install(store, "voice", "v1");
+        try (LoadLease lease = store.acquire(first)) { store.markReady(lease); }
+        store.unload(first);
+
+        ModelVersion second = install(store, "voice", "v2");
+        try (LoadLease lease = store.acquire(second)) { store.markReady(lease); }
+
+        assertEquals("v1", store.registry().rollbackCandidate("voice").manifest().version);
+        store.markCorrupt(second);
+        assertEquals("v1", store.registry().lastKnownGood("voice").manifest().version);
+        assertNull(store.registry().rollbackCandidate("voice"));
+
+        ModelStore restarted = store(root, p -> {});
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+        assertEquals(ModelVersion.State.INSTALLED, restarted.registry().lastKnownGood("voice").state());
+    }
+
+    @Test public void removingCurrentVersionPromotesRollbackCandidate() throws Exception {
+        File root = temp.newFolder("remove-rollback"); ModelStore store = store(root, p -> {});
+        ModelVersion first = install(store, "voice", "v1");
+        try (LoadLease lease = store.acquire(first)) { store.markReady(lease); }
+        store.unload(first);
+        ModelVersion second = install(store, "voice", "v2");
+        try (LoadLease lease = store.acquire(second)) { store.markReady(lease); }
+        assertEquals("v1", store.registry().rollbackCandidate("voice").manifest().version);
+
+        assertEquals(RemovalResult.REMOVED, store.remove(second));
+        assertEquals("v1", store.registry().lastKnownGood("voice").manifest().version);
+        assertNull(store.registry().rollbackCandidate("voice"));
+        assertEquals("v1", store(root, p -> {}).registry().lastKnownGood("voice").manifest().version);
+    }
+
+    @Test public void failedQuarantineCanBeRetriedAndSurvivesRestart() throws Exception {
+        File root = temp.newFolder("quarantine-retry"); ModelStore base = store(root, p -> {});
+        ModelVersion first = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(first)) { base.markReady(lease); }
+        base.unload(first);
+        ModelVersion second = install(base, "voice", "v2");
+        try (LoadLease lease = base.acquire(second)) { base.markReady(lease); }
+
+        final boolean[] fail = {true};
+        ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, point -> {
+                    if (fail[0] && "BEFORE_REGISTRY_RENAME".equals(point)) throw new IOException("quarantine write fault");
+                });
+        ModelVersion current = faulted.registry().find("voice", "v2");
+        try { faulted.markCorrupt(current); fail("first quarantine write must fail"); }
+        catch (IOException expected) { assertEquals("quarantine write fault", expected.getMessage()); }
+        fail[0] = false;
+        faulted.markCorrupt(current); // retry after the in-memory state is already CORRUPT
+
+        ModelStore restarted = store(root, p -> {});
+        assertEquals(ModelVersion.State.CORRUPT, restarted.registry().find("voice", "v2").state());
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+    }
+
+    @Test public void failedQuarantineRecoversSafelyAfterImmediateRestart() throws Exception {
+        File root = temp.newFolder("quarantine-restart"); ModelStore base = store(root, p -> {});
+        ModelVersion first = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(first)) { base.markReady(lease); }
+        base.unload(first);
+        ModelVersion second = install(base, "voice", "v2");
+        try (LoadLease lease = base.acquire(second)) { base.markReady(lease); }
+
+        ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, point -> {
+                    if ("BEFORE_REGISTRY_RENAME".equals(point)) throw new IOException("quarantine write fault");
+                });
+        ModelVersion current = faulted.registry().find("voice", "v2");
+        try { faulted.markCorrupt(current); fail("quarantine write must fail"); }
+        catch (IOException expected) { assertEquals("quarantine write fault", expected.getMessage()); }
+
+        ModelStore restarted = store(root, p -> {});
+        assertEquals(ModelVersion.State.CORRUPT, restarted.registry().find("voice", "v2").state());
+        assertEquals("v1", restarted.registry().lastKnownGood("voice").manifest().version);
+        assertNull(restarted.registry().rollbackCandidate("voice"));
+    }
+
+    @Test public void stagedQuarantineWithoutMatchingRollbackFailsClosedOnRestart() throws Exception {
+        File root = temp.newFolder("quarantine-no-sidecar"); ModelStore base = store(root, p -> {});
+        ModelVersion version = install(base, "voice", "v1");
+        try (LoadLease lease = base.acquire(version)) { base.markReady(lease); }
+
+        ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA),
+                new IntegrityVerifier(), () -> now, point -> {
+                    if ("BEFORE_REGISTRY_RENAME".equals(point)) throw new IOException("quarantine write fault");
+                });
+        try { faulted.markCorrupt(faulted.registry().find("voice", "v1")); fail("quarantine write must fail"); }
+        catch (IOException expected) { assertEquals("quarantine write fault", expected.getMessage()); }
+        assertTrue(new File(root, "rollback.0").delete() || !new File(root, "rollback.0").exists());
+        assertTrue(new File(root, "rollback.1").delete() || !new File(root, "rollback.1").exists());
+
+        try { store(root, p -> {}); fail("missing rollback sidecar must fail closed"); }
+        catch (ModelStore.StoreException expected) { assertEquals(RuntimeError.MODEL_CORRUPT, expected.error()); }
     }
 
     @Test public void budgetAndIdentity() throws Exception {
@@ -324,20 +659,32 @@ public class ModelStoreTest {
     }
 
     @Test public void interruptedRemovalIsExplicitlyReclaimable() throws Exception {
-        File root = temp.newFolder("remove-retry"); ModelStore store = store(root, p -> {});
-        ModelVersion a = install(store, "v", "1"), b = install(store, "v", "2");
-        ModelStore.LocalFileOps local = new ModelStore.LocalFileOps(); final boolean[] fail = {true};
-        ModelStore.FileOps injected = new ModelStore.FileOps() {
-            public void rename(File x, File y) throws IOException { local.rename(x, y); }
-            public void sync(FileOutputStream out) throws IOException { local.sync(out); }
-            public void delete(File f) throws IOException { if (fail[0] && f.getName().equals("weights.bin")) throw new IOException("removal fault"); local.delete(f); }
-            public long usableSpace(File f) { return Long.MAX_VALUE; }
-        };
-        ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(), () -> now, p -> {}, injected);
-        try { faulted.remove(b); fail("removal fixture"); } catch (IOException expected) { assertEquals("removal fault", expected.getMessage()); }
-        assertNull(faulted.registry().find("v", "2")); assertTrue(faulted.orphanStages().contains(b.directory()));
-        fail[0] = false; faulted.reclaimOrphan(b.directory()); assertFalse(b.directory().exists());
-        assertTrue(a.directory().isDirectory()); assertNotNull(store(root, p -> {}).registry().find("v", "1"));
+        for (String point : new String[]{"payload", "directory", "owner"}) {
+            File root = temp.newFolder("remove-retry-" + point); ModelStore store = store(root, p -> {});
+            ModelVersion a = install(store, "v", "1"), b = install(store, "v", "2");
+            File target = point.equals("payload") ? new File(b.directory(), "weights.bin")
+                    : point.equals("directory") ? b.directory()
+                    : new File(b.directory().getParentFile(), b.directory().getName() + ".owner");
+            ModelStore.LocalFileOps local = new ModelStore.LocalFileOps(); final boolean[] fail = {true};
+            ModelStore.FileOps injected = new ModelStore.FileOps() {
+                public void rename(File x, File y) throws IOException { local.rename(x, y); }
+                public void sync(FileOutputStream out) throws IOException { local.sync(out); }
+                public void delete(File f) throws IOException { if (fail[0] && f.equals(target)) throw new IOException("removal fault"); local.delete(f); }
+                public long usableSpace(File f) { return 4096; }
+            };
+            ModelStore faulted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(), () -> now, p -> {}, injected);
+            try { faulted.remove(b); fail("removal fixture"); } catch (IOException expected) { assertEquals("removal fault", expected.getMessage()); }
+            assertNull(faulted.registry().find("v", "2")); assertTrue(faulted.orphanStages().contains(b.directory()));
+            ModelStore restarted = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(), () -> now, p -> {}, injected);
+            assertNull(restarted.registry().find("v", "2"));
+            assertTrue(restarted.orphanStages().contains(b.directory()));
+            assertEquals(point.equals("payload"), new File(b.directory(), "weights.bin").exists());
+            assertEquals(!point.equals("owner"), b.directory().exists());
+            fail[0] = false; restarted.reclaimOrphan(b.directory()); assertFalse(b.directory().exists());
+            assertTrue(restarted.orphanStages().isEmpty());
+            assertNull(store(root, p -> {}).registry().find("v", "2"));
+            assertTrue(a.directory().isDirectory()); assertNotNull(store(root, p -> {}).registry().find("v", "1"));
+        }
     }
 
     @Test public void ownerOnlyResidueAfterRenameAndDeleteFaults() throws Exception {

@@ -1,5 +1,31 @@
 # Module and file map
 
+> **Current-state reconciliation — 2026-12-03:** Rows describing Android as a
+> test-only system-TTS companion are historical ownership notes. The current
+> Android implementation also contains the AI voice/model/translation runtime,
+> timeline scheduler and GPUI bridge. Verify current behavior against
+> `apps/android/app/src/main/`, `apps/gpui-android/`, tests and the roadmap;
+> do not infer absence from those historical rows.
+
+Current model admission: `RuntimeHost.packCompatible` owns the Android runtime
+ABI/API/provider preflight, while `VoicePackManager.CompatibilityGate` rejects
+an incompatible pack before network or staging mutation. `AiSpeechEngine` and
+the native smoke path retain independent post-install compatibility checks.
+
+Current Android hardsub path (2026-12-08): `SettingsActivity` owns explicit
+MediaProjection consent; `AniSubService` owns the foreground capture session,
+current media-clock context and cue injection; `input/MediaProjectionSubtitleProducer`
+owns bounded ImageReader frames; `HardSubtitleOcr` owns local bundled Latin/Chinese
+recognition; `SubtitleInputPipeline` owns normalization, generation and dedupe.
+Pixels and subtitle text are not logged or persisted. Live A/V replay remains a
+separate evidence gate.
+
+Current owner-observer UI path: `NativeServiceEventDecoder` projects bounded
+CAPABILITIES state (including the optional per-language `updateAvailable`
+marker) without forwarding raw JSON; `ui/` owns the sessionless `UpdateAvailable`
+state and `apps/gpui-android/` renders it as informational copy. The Java
+settings surface remains the only update action owner; GPUI has no command peer.
+
 External host additions: `ExternalHost.cs`/`ExternalMedia.cs` own no-player local UI, bounded
 cue/live recognition scheduling and pipe/session controls; `CaptureBridge.cs`/`CapturePanel.cs`
 own explicit selected-source capture and stale-result guards; `ChromeSetupPanel.cs` is user-click
@@ -92,7 +118,19 @@ now exist; neither establishes a shared production binary or Android AI portabil
 - `CapabilityActivity.java`: test capability/limitation screen, not production model settings.
 - `apps/android/tests/SessionGateTest.java`: dependency-free Java admission/bounds regression suite.
 - `apps/android/app/build.gradle` and manifest: standalone minSdk 23 / targetSdk 34 companion,
-  `com.anisub.runtime/.AniSubService`; no AIDL, translation, OCR, ASR or capture permission.
+  `com.anisub.runtime/.AniSubService`; MediaProjection foreground-service permissions support
+  the explicit hardsub path; no AIDL or microphone capture permission.
+- `apps/android/app/src/main/java/com/anisub/runtime/input/InputContracts.java`: metadata-only,
+  bounded OCR/ASR seams with consent, authorization, generation and result validation; it does
+  not expose raw media. `MediaProjectionSubtitleProducer` is the separate explicit Android
+  hardsub producer and remains ROI/cadence/in-flight bounded.
+- `apps/android/app/src/main/java/com/anisub/runtime/input/InputRouter.java`: direct-text-first
+  source selection; OCR and ASR are explicit authorized fallbacks, never implicit capture.
+
+Current contract boundary (2026-12-02): `AniSubService` authenticates each Messenger message from
+the sending UID to exact package and same signer before reading its Bundle; the declared `BIND`
+permission is not required. `apps/android/contract-client/` is a separate debug/test APK with
+applicationId `com.anibox.tv.debug` for isolated same-signer interoperability checks.
 
 This private transport is not canonical semantic protocol v1. No model manager, downloadable
 Android voice catalog, regional/gender selection or v2 handler exists yet. See

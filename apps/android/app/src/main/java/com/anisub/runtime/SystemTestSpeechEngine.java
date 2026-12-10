@@ -15,6 +15,8 @@ final class SystemTestSpeechEngine implements SpeechEngine {
     private TextToSpeech tts;
     private volatile boolean ready;
     private volatile Voice legacyVoice;
+    /** Bounded start history closes the provider-callback/main-looper race without retaining text. */
+    private final Set<String> startedIds = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
     private String language="vi";
     private float volume=1f;
     private volatile String state = "initializing";
@@ -33,7 +35,13 @@ final class SystemTestSpeechEngine implements SpeechEngine {
             } else { state = "engine-unavailable"; changed.run(); }
         });
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) { listener.started(id); }
+            @Override public void onStart(String id) {
+                synchronized (startedIds) {
+                    startedIds.add(id);
+                    while (startedIds.size() > 512) startedIds.remove(startedIds.iterator().next());
+                }
+                listener.started(id);
+            }
             @Override public void onDone(String id) { listener.finished(id); }
             @Override public void onError(String id) { listener.failed(id); }
             @Override public void onStop(String id, boolean interrupted) { listener.finished(id); }
@@ -66,12 +74,21 @@ final class SystemTestSpeechEngine implements SpeechEngine {
     public void legacy(){language="vi";volume=1f;if(tts!=null){if(legacyVoice!=null)tts.setVoice(legacyVoice);tts.setPitch(1);tts.setSpeechRate(1);}}
     public boolean speak(String text, String id) {
         if (tts == null) return false;
+        startedIds.remove(id);
         Voice voice = tts.getVoice();
         if (voice == null || voice.isNetworkConnectionRequired() || voice.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
                 || !language.equals(voice.getLocale().getLanguage())) return false;
         Bundle params=new Bundle();params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME,volume);
         return tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) == TextToSpeech.SUCCESS;
     }
+    public boolean started(String id) { return startedIds.contains(id); }
+    public boolean stopAndReportStarted(String id) {
+        synchronized (startedIds) {
+            boolean started = startedIds.contains(id);
+            if (tts != null) tts.stop();
+            return started;
+        }
+    }
     public void stop() { if (tts != null) tts.stop(); }
-    public void release() { ready = false; scanner.shutdownNow(); if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } }
+    public void release() { ready = false; startedIds.clear(); scanner.shutdownNow(); if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } }
 }

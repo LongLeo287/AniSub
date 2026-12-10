@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 public final class CatalogRepository {
     public static final String URL="https://github.com/LongLeo287/AniSub/releases/download/catalog-v1/catalog.json";
     // DownloadManager hides redirect hops, so the reviewed catalog itself is pinned too.
-    public static final String REMOTE_SHA256="ac12f19e02bb11434ef4f8eb5fb155da9ad26631d345790e35eea02a3d0b26c0";
+    public static final String REMOTE_SHA256="b40c63975993de2ae01483c4a566011c193f3b8d425f7955e06350917a1eba8b";
     public static boolean trustedRemote(String json){
         try{
             byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(json.getBytes(StandardCharsets.UTF_8));

@@ -49,4 +49,18 @@ public final class CallerPolicy {
         }
         return false;
     }
+
+    /**
+     * Narrow internal rule for a UI/bridge packaged in the owner APK itself. This is deliberately
+     * separate from the AniBox client rule: it does not add another external package, and it still
+     * refuses shared UIDs and a package signed by a different certificate.
+     */
+    public static boolean trustedOwner(int sendingUid, int ownerUid, String ownerPackage, Packages packages) {
+        if (sendingUid < 0 || ownerUid < 0 || sendingUid != ownerUid || ownerPackage == null
+                || ownerPackage.length() == 0 || packages == null) return false;
+        String[] owned;
+        try { owned = packages.packagesForUid(sendingUid); } catch (RuntimeException e) { return false; }
+        if (owned == null || owned.length != 1 || !ownerPackage.equals(owned[0])) return false;
+        try { return packages.sameSignerAsSelf(ownerPackage); } catch (RuntimeException e) { return false; }
+    }
 }

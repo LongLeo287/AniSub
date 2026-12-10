@@ -2,8 +2,10 @@ package com.anisub.runtime.ai;
 
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Engine-neutral narration pipeline: ONE inference worker, up to {@link #MAX_AHEAD} prepared
@@ -20,10 +22,12 @@ import java.util.List;
  * No subtitle text is logged. Text only flows to the synthesizer.
  */
 public final class NarrationPipeline {
-    public static final int MAX_AHEAD = 2;
+    /** Eight prepared cues match the service queue and absorb inference jitter without unbounded PCM growth. */
+    public static final int MAX_AHEAD = 8;
     public static final int MAX_WAVE_SECONDS = 30;
     public static final long MAX_WAVE_BYTES = 8L << 20, MAX_PREPARED_BYTES = 16L << 20;
     public static final int FADE_IN_MS = 80;
+    private static final long OUTPUT_PREPARE_TIMEOUT_MS = 2000;
 
     public interface Cancel { boolean cancelled(); }
     public interface Synthesizer {
@@ -65,8 +69,12 @@ public final class NarrationPipeline {
     private final RatePolicy rates;
     private final long stallMs;
     private final LinkedList<Utterance> utterances = new LinkedList<>();
+    /** Bounded start history closes the stop-vs-main-looper callback race without retaining text. */
+    private final LinkedHashSet<String> startedHistory = new LinkedHashSet<>();
     private long generation, preparedBytes;
-    private boolean closed, sinkOpen;
+    private boolean closed, sinkOpen, preparePending;
+    /** Writer-owned output state; normal completion leaves the stream armed for the next cue. */
+    private boolean outputArmed;
     private final Thread inference, writer;
     // Diagnostic counters only (no content).
     private long synthesizedSegments, discardedResults, failures;
@@ -81,10 +89,32 @@ public final class NarrationPipeline {
         inference.start(); writer.start();
     }
 
+    /** Ask the PCM writer to open output, with a bounded wait and no playback. */
+    public boolean prepareOutput() {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(OUTPUT_PREPARE_TIMEOUT_MS);
+        synchronized (lock) {
+            if (closed || sinkOpen) return !closed;
+            preparePending = true;
+            lock.notifyAll();
+            while (!closed && !sinkOpen && preparePending) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return false;
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(lock, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return !closed && sinkOpen;
+        }
+    }
+
     /** Prepare ahead. Returns false when the look-ahead budget is full or the id is known. */
     public boolean prefetch(String id, String text, float speed) {
         synchronized (lock) {
-            if (closed || text == null || text.isEmpty() || find(id) != null || pendingAhead() >= MAX_AHEAD) return false;
+            if (closed || id == null || id.isEmpty() || text == null || text.isEmpty()
+                    || find(id) != null || pendingAhead() >= MAX_AHEAD) return false;
             utterances.add(new Utterance(id, generation, TextSplitter.split(text), speed));
             lock.notifyAll();
             return true;
@@ -93,21 +123,28 @@ public final class NarrationPipeline {
 
     /**
      * Make {@code id} the active utterance. Reuses a prefetched result for the same id;
-     * prefetched utterances queued before it are obsolete and dropped (host order is FIFO).
+     * other bounded prefetched utterances remain available; the service's retainOnly() owns
+     * retirement so a reordered timeline cannot discard valid PCM before its cue is spoken.
      */
     public boolean speak(String id, String text, float speed) {
         synchronized (lock) {
-            if (closed || text == null || text.isEmpty()) return false;
+            if (closed || id == null || id.isEmpty() || text == null || text.isEmpty()) return false;
             for (Utterance u : utterances) if (u.active) return false; // host plays one at a time
+            List<String> requestedSegments = TextSplitter.split(text);
             Utterance target = find(id);
-            Iterator<Utterance> it = utterances.iterator();
-            while (it.hasNext()) {
-                Utterance u = it.next();
-                if (u == target) break;
-                drop(it, u);
+            if (target != null && (!target.segments.equals(requestedSegments)
+                    || Float.compare(target.speed, speed) != 0)) {
+                // A cue id is transport identity, not content identity. Retire an in-flight or
+                // completed prefetch before accepting replacement work so stale PCM cannot play.
+                Iterator<Utterance> it = utterances.iterator();
+                while (it.hasNext()) {
+                    Utterance candidate = it.next();
+                    if (candidate == target) { drop(it, candidate); break; }
+                }
+                target = null;
             }
             if (target == null) {
-                target = new Utterance(id, generation, TextSplitter.split(text), speed);
+                target = new Utterance(id, generation, requestedSegments, speed);
                 utterances.addFirst(target);
             }
             target.active = true;
@@ -117,21 +154,38 @@ public final class NarrationPipeline {
     }
 
     /** Retire everything: queued, in-flight and playing. Bounded and non-blocking. */
-    public void stop() {
+    public void stop() { stopAndReportStarted(null); }
+    /** Retire output under the writer lock and report start state atomically for one id. */
+    public boolean stopAndReportStarted(String id) {
         synchronized (lock) {
+            boolean started = id != null && started(id);
+            if (closed) return started;
+            // History belongs to the generation being retired. Capture the requested id above
+            // so stop-vs-callback reporting stays atomic, then prevent reuse leaking that state.
+            startedHistory.clear();
             generation++;
             Iterator<Utterance> it = utterances.iterator();
             while (it.hasNext()) drop(it, it.next());
-            sink.halt();
+            if (sinkOpen) haltOutput();
             lock.notifyAll();
+            return started;
         }
     }
 
     public void release() {
-        synchronized (lock) { closed = true; generation++; utterances.clear(); preparedBytes = 0; sink.halt(); lock.notifyAll(); }
+        synchronized (lock) {
+            if (!closed) {
+                closed = true;
+                generation++;
+                utterances.clear();
+                startedHistory.clear();
+                preparedBytes = 0;
+                if (sinkOpen) haltOutput();
+                lock.notifyAll();
+            }
+        }
         inference.interrupt(); writer.interrupt();
         try { writer.join(1000); inference.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        sink.release();
     }
 
     /** Drop prefetched (not active) utterances whose ids the host no longer queues. */
@@ -144,6 +198,27 @@ public final class NarrationPipeline {
     }
 
     public int preparedCount() { synchronized (lock) { return utterances.size(); } }
+    /** True only when a non-active prefetched utterance has complete, playable PCM. */
+    public boolean prepared(String id) {
+        synchronized (lock) {
+            Utterance u = find(id);
+            return u != null && !u.active && u.synthesized && u.failure == null && !u.chunks.isEmpty();
+        }
+    }
+    /** Provider-side start state, observed under the same lock as stop(). */
+    public boolean started(String id) {
+        synchronized (lock) {
+            Utterance u = find(id);
+            return (u != null && u.started) || startedHistory.contains(id);
+        }
+    }
+    /** Failure of a prefetched utterance remains queryable until service-side retirement. */
+    public String failure(String id) {
+        synchronized (lock) {
+            Utterance u = find(id);
+            return u == null ? null : u.failure;
+        }
+    }
     public long preparedBytes() { synchronized (lock) { return preparedBytes; } }
     /** Diagnostics without content: segments, discarded stale results, failures, measured RTF. */
     public String diagnostics() {
@@ -183,7 +258,11 @@ public final class NarrationPipeline {
             synchronized (lock) {
                 if (!current(job)) { discardedResults++; continue; }
                 job.nextSegment = index + 1;
-                if (failure == null && wave != null) failure = validate(wave);
+                if (failure == null && wave == null) failure = "PROVIDER_FAILED";
+                if (failure == null && wave != null) {
+                    failure = validate(wave);
+                    if (failure == null && wave.length == 0) failure = "PROVIDER_FAILED";
+                }
                 if (failure == null && wave != null && wave.length > 0) {
                     short[] pcm = toPcm(wave, index == 0 ? FADE_IN_MS * synth.sampleRate() / 1000 : 0);
                     long bytes = pcm.length * 2L;
@@ -229,16 +308,47 @@ public final class NarrationPipeline {
 
     // ---------------------------------------------------------------- PCM writer
     private void writerLoop() {
-        while (true) {
-            Utterance u;
-            synchronized (lock) {
-                while (!closed && (u = activeReady()) == null) {
-                    try { lock.wait(); } catch (InterruptedException e) { return; }
+        try {
+            while (true) {
+                Utterance u;
+                synchronized (lock) {
+                    while (!closed && !preparePending && activeReady() == null) lock.wait();
+                    if (closed) return;
+                    u = preparePending ? null : activeReady();
                 }
-                if (closed) return;
-                u = activeReady();
+                if (u != null) {
+                    play(u);
+                } else {
+                    try {
+                        openSink();
+                    } catch (Throwable ignored) {
+                        // openSink wakes prepareOutput with a failed result.
+                    }
+                }
             }
-            play(u);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            // A late native open must finish before the writer releases the sink.
+            sink.release();
+        }
+    }
+
+    /** Writer only. Open outside the pipeline lock so stop and release can retire work. */
+    private void openSink() throws Exception {
+        synchronized (lock) {
+            if (closed || sinkOpen) return;
+        }
+        boolean opened = false;
+        try {
+            sink.open(synth.sampleRate());
+            opened = true;
+        } finally {
+            synchronized (lock) {
+                sinkOpen = opened;
+                preparePending = false;
+                lock.notifyAll();
+            }
         }
     }
 
@@ -252,14 +362,17 @@ public final class NarrationPipeline {
         long written = 0, lastProgress = System.currentTimeMillis();
         boolean playing = false;
         try {
-            if (!sinkOpen) { sink.open(synth.sampleRate()); sinkOpen = true; }
-            sink.reset(); // drops anything left by a halted, retired utterance
+            openSink();
+            synchronized (lock) {
+                if (!current(u)) return;
+            }
+            if (!outputArmed) sink.reset(); // stale PCM was flushed by haltOutput()
             // Some devices do not reset the head position on flush: measure relative to here.
             final long base = sink.playedFrames();
             while (true) {
                 short[] chunk; boolean done; String failure;
                 synchronized (lock) {
-                    if (!current(u)) { sink.halt(); return; }
+                    if (!current(u)) { haltOutput(); return; }
                     chunk = u.chunks.peekFirst(); done = u.synthesized && u.chunks.isEmpty(); failure = u.failure;
                     if (chunk == null && failure != null) { finish(u, failure); return; }
                     if (chunk == null && !done) {
@@ -270,46 +383,67 @@ public final class NarrationPipeline {
                 }
                 if (done) break;
                 int offset = 0;
+                if (!playing) {
+                    // Arm the platform output before the first non-blocking write. Some Android
+                    // AudioTrack implementations otherwise add startup latency per utterance;
+                    // STARTED is still emitted only after write() accepts actual PCM below.
+                    sink.play();
+                    outputArmed = true;
+                    playing = true;
+                }
                 while (offset < chunk.length) {
                     int n = sink.write(chunk, offset, Math.min(chunk.length - offset, 2048));
-                    if (n < 0) { synchronized (lock) { if (current(u)) { failures++; finish(u, "PROVIDER_FAILED"); } } return; }
+                    if (n < 0) { synchronized (lock) { if (current(u)) { haltOutput(); failures++; finish(u, "PROVIDER_FAILED"); } } return; }
                     synchronized (lock) {
-                        if (!current(u)) { sink.halt(); return; }
+                        if (!current(u)) { haltOutput(); return; }
                         if (n > 0) { offset += n; written += n; lastProgress = System.currentTimeMillis(); }
                         // Under the lock so STARTED can never follow a stop() that retired u.
-                        if (!playing && written > 0) { sink.play(); playing = true; u.started = true; listener.started(u.id); }
+                        if (!u.started && written > 0) {
+                            u.started = true; startedHistory.add(u.id);
+                            while (startedHistory.size() > 512) startedHistory.remove(startedHistory.iterator().next());
+                            listener.started(u.id);
+                            if (!current(u)) { haltOutput(); return; }
+                        }
                     }
                     if (n == 0) {
-                        if (System.currentTimeMillis() - lastProgress > stallMs) { synchronized (lock) { if (current(u)) { failures++; finish(u, "TIMEOUT"); } } return; }
+                        if (System.currentTimeMillis() - lastProgress > stallMs) { synchronized (lock) { if (current(u)) { haltOutput(); failures++; finish(u, "TIMEOUT"); } } return; }
                         Thread.sleep(10);
                     }
                 }
                 synchronized (lock) {
-                    if (!current(u)) { sink.halt(); return; }
+                    if (!current(u)) { haltOutput(); return; }
                     u.chunks.removeFirst(); u.bytes -= chunk.length * 2L; preparedBytes -= chunk.length * 2L;
                 }
             }
             // Drain: wait for the device to report every written frame played (bounded).
             long deadline = System.currentTimeMillis() + written * 1000L / Math.max(1, synth.sampleRate()) + 1500;
             long lastPlayed = -1;
+            boolean drained = written == 0;
             while (true) {
-                synchronized (lock) { if (!current(u)) { sink.halt(); return; } }
+                synchronized (lock) { if (!current(u)) { haltOutput(); return; } }
                 long played = sink.playedFrames() - base;
-                if (played >= written || System.currentTimeMillis() > deadline) break;
+                if (played >= written) { drained = true; break; }
+                if (System.currentTimeMillis() > deadline) break;
                 if (played != lastPlayed) { lastPlayed = played; lastProgress = System.currentTimeMillis(); }
                 else if (System.currentTimeMillis() - lastProgress > stallMs) break;
                 Thread.sleep(15);
             }
             synchronized (lock) {
-                if (!current(u)) { sink.halt(); return; }
-                sink.halt();
+                if (!current(u)) { haltOutput(); return; }
+                if (!drained) { haltOutput(); failures++; finish(u, "TIMEOUT"); return; }
                 finish(u, written > 0 ? null : (u.failure != null ? u.failure : "PROVIDER_FAILED"));
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
-            synchronized (lock) { if (current(u)) { failures++; finish(u, "PROVIDER_FAILED"); } }
+            synchronized (lock) { if (current(u)) { haltOutput(); failures++; finish(u, "PROVIDER_FAILED"); } }
         }
+    }
+
+    /** Called by writer/control paths; a halt also invalidates the normal-finish armed state. */
+    private void haltOutput() {
+        sink.halt();
+        outputArmed = false;
     }
 
     /** Called under lock: retire u and notify outside-visible terminal state exactly once. */

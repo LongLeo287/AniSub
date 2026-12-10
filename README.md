@@ -1,5 +1,11 @@
 # AniSub
 
+> **Readiness:** Android runtime source and emulator evidence are implemented,
+> but the product remains **PARTIAL / NOT RELEASE VERIFIED**. Physical-TV
+> acoustic timing, signed APK installation, signed AniBox pairing, provider/legal
+> approval for ML Kit on TV, and release publication are still unverified or
+> blocked. See [the 100% blueprint](docs/anisub-100-percent-blueprint.md).
+
 AniSub là runtime độc lập hỗ trợ phụ đề, dịch và giọng đọc đồng bộ với playback.
 AniBox là client qua addon riêng do Claude phụ trách. AniSub không sở hữu player, catalog hay nguồn phim.
 
@@ -12,9 +18,9 @@ Trạng thái 2026-10-07: **host Windows nền chạy model thật**, Chrome com
 OCR Việt/Anh và ASR thu âm riêng tiến trình. Turbo/codec/Whisper/OCR đã tải và xác minh.
 Chrome extension cần nạp/đăng ký bằng thao tác người dùng; chưa kiểm thử trong Chrome đã cài.
 Android: **AniSub cho TV** có giọng thuyết minh AI chạy ngay trên máy (sherpa-onnx + giọng Piper
-`vi_VN-vais1000-medium`), tự tải gói giọng ngay lần đầu chạy, kiểm tra SHA-256, sau đó
+`vi_VN-vais1000-medium`), tải gói giọng chỉ sau khi người dùng xác nhận, kiểm tra SHA-256, sau đó
 chạy offline; giao thức Messenger major 1 / minor 2 với AniBox cùng chữ ký. Từ 0.3.0: phụ đề khác
-ngôn ngữ giọng đọc được dịch ngay trên TV (ML Kit Translate; gói dịch tiếng Việt tự tải lần đầu, gói khác tự tải khi cần) và có thêm giọng
+ngôn ngữ giọng đọc được dịch ngay trên TV (ML Kit Translate; mô hình phải được người dùng tải hoặc bật opt-in theo cài đặt) và có thêm giọng
 tiếng Anh `en_US-ljspeech-medium` (gói `voices-en-v1`, chờ phát hành). Số đo trên P650
 đang chờ kiểm thử phần cứng. Mã nguồn công khai: https://github.com/LongLeo287/AniSub (GPL-3.0-or-later).
 [Cách dùng video ở ứng dụng riêng](docs/external-desktop.md), [kiểm chứng](docs/full-desktop-validation.md).
@@ -56,10 +62,9 @@ ngôn ngữ giọng đọc được dịch ngay trên TV, nên AI Thuyết minh 
    - Từ AniBox: AniBox tự tải và cài bản chính thức (kiểm tra SHA-256 và chữ ký).
    - Hoặc bằng ứng dụng **Downloader** trên TV, nhập địa chỉ:
      `https://github.com/LongLeo287/AniSub/releases/latest/download/AniSub.apk`
-3. Ngay lần đầu AniSub chạy (AniBox kết nối hoặc bạn mở AniSub), giọng tiếng Việt mặc định (khoảng
-   64 MB, từ GitHub của AniSub) và gói dịch tiếng Việt (khoảng 30 MB, từ máy chủ Google) **tự tải**;
-   mở **AniSub** để xem tiến độ, giấy phép và bấm **Nghe thử**. Mọi tệp được tải bằng trình tải
-   xuống của Android rồi kiểm tra SHA-256 (ML Kit của Google có thể liên lạc máy chủ Google, không gửi phụ đề). Giọng tiếng Anh là tùy chọn.
+3. Mở AniSub hoặc vào phần cài đặt từ AniBox để xem dung lượng, giấy phép và bấm **Đồng ý tải**
+   cho từng gói. Không có gói voice/model nào tự tải chỉ vì AniBox bind vào service. Mọi tệp được tải
+   bằng trình tải xuống của Android rồi kiểm tra SHA-256; giọng chạy offline sau khi cài.
 4. Trong AniBox, vào **Cài đặt › AniSub** chọn **Ngôn ngữ giọng đọc** (Việt hoặc Anh), rồi bấm chip
    **Thuyết minh** trong trình phát. Khi giọng AI đọc, AniBox tự giảm âm lượng phim rồi trả lại khi đọc xong.
 5. Cập nhật: khi có AniSub mới, AniBox bắt cập nhật lúc mở app (trường `mandatory` trong `anisub.json`; vắng

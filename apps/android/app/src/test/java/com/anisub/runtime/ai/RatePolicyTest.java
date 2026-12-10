@@ -16,16 +16,18 @@ public class RatePolicyTest {
         assertEquals(1.2f, p.choose(100, -1, 1.2f), 1e-6);
     }
 
-    @Test public void fittingPhraseKeepsBaseAndTightPhraseSpeedsUpAtMost115() {
+    @Test public void fittingPhraseKeepsBaseAndDenseKnownSlotUsesBoundedAcceleration() {
         RatePolicy p = new RatePolicy();
         // 22 units at 11 units/s = 2 s natural.
         assertEquals(1.0f, p.choose(22, 5000, 1.0f), 1e-6);
         assertEquals(1.1f, p.choose(22, 2000 * 10 / 11, 1.0f), 1e-3);
-        assertEquals(1.15f, p.choose(22, 500, 1.0f), 1e-6);
-        // Auto bound is relative to the user base rate.
-        assertEquals(1.2f * 1.15f, p.choose(220, 100, 1.2f), 1e-5);
+        assertEquals(1.8f, p.choose(22, 500, 1.0f), 1e-6);
+        // Normal fitting preserves the user base rate when it is sufficient.
+        assertEquals(1.2f, p.choose(22, 2000 * 10 / 11, 1.2f), 1e-5);
+        // A dense known slot may use the absolute cap, never an unbounded speed.
+        assertEquals(RatePolicy.AUTO_ABSOLUTE_MAX, p.choose(220, 100, 1.2f), 1e-5);
         float any = p.choose(500, 1, 0.8f);
-        assertTrue(any >= 0.8f * RatePolicy.AUTO_MIN && any <= 0.8f * RatePolicy.AUTO_MAX + 1e-6);
+        assertTrue(any >= 0.8f * RatePolicy.AUTO_MIN && any <= RatePolicy.AUTO_ABSOLUTE_MAX + 1e-6);
     }
 
     @Test public void observationIsBoundedEma() {

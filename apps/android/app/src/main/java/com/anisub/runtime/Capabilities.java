@@ -104,6 +104,7 @@ public final class Capabilities {
         v.put("state", state);
         VoiceCatalog.Pack p = s.pack;
         if (p != null) v.put("id", p.id).put("version", s.installedVersion != null ? s.installedVersion : p.version).put("sizeBytes", p.totalBytes);
+        if (s.updateAvailable) v.put("updateAvailable", true);
         if (DOWNLOADING.equals(state)) v.put("doneBytes", s.doneBytes);
         if (s.error != null) v.put("error", s.error);
         JSONArray list = new JSONArray();

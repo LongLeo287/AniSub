@@ -1,0 +1,19 @@
+1
+00:00:01,000 --> 00:00:04,500
+Xin chào, đây là câu kiểm thử đầu tiên.
+
+2
+00:00:05,000 --> 00:00:08,500
+AniSub đọc phụ đề theo thời gian phát.
+
+3
+00:00:09,000 --> 00:00:12,500
+Không được bỏ qua hoặc đọc nhầm câu.
+
+4
+00:00:13,000 --> 00:00:17,000
+Tạm dừng và tua lại phải tạo lại phiên đúng.
+
+5
+00:00:18,000 --> 00:00:23,000
+Đây là fixture kiểm thử trực tiếp trên AniBox debug.

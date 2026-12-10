@@ -15,6 +15,7 @@ import com.anisub.runtime.settings.AniSubPrefs;
 import com.anisub.runtime.voice.VoiceRegistry;
 import com.anisub.runtime.voice.CatalogRepository;
 import com.anisub.runtime.models.IntegrityVerifier;
+import com.anisub.runtime.models.ModelCompatibility;
 import com.anisub.runtime.models.ModelStore;
 import com.anisub.runtime.models.StorageBudget;
 import com.anisub.runtime.translate.LanguageTags;
@@ -42,7 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class RuntimeHost {
     public static final String PREFS = "anisub";
     public static final String KEY_RATE = "defaultRate", KEY_VOICE = "voice";
-    /** "Tự tải gói dịch khi cần" (default on); "firstRunModel" = the first-run vi model download finished. */
+    /** "Tự tải gói dịch khi cần" (default off); "firstRunModel" = a prior vi model download finished. */
     public static final String KEY_AUTO_MODELS = "autoDownloadModels", KEY_FIRST_RUN_MODEL = "firstRunModel";
     /** Free space kept when a translation model is downloaded automatically. */
     public static final long MODEL_SPACE_BYTES = 200L << 20;
@@ -75,8 +76,11 @@ public final class RuntimeHost {
     private final String versionName;
     private final long versionCode;
     private volatile boolean sessionActive;
+    /** True while a reset waits for the engine loader to release native resources and leases. */
+    private volatile boolean storeResetting;
     private AutoDownloader voiceAuto, modelAuto;
     private boolean voiceWasBusy;
+    private volatile boolean autoVoiceInFlight;
 
     public static synchronized RuntimeHost get(Context context) {
         if (instance == null) instance = new RuntimeHost(context.getApplicationContext());
@@ -107,21 +111,27 @@ public final class RuntimeHost {
         versionName = name; versionCode = code;
         openStore();
         translation = new MlKitTranslation(context, this::changed);
+        translation.refresh();
         startAutoDownloads();
     }
 
-    // ---------------------------------------------------------------- first run (owner 07-10-2026)
+    // ---------------------------------------------------------------- consented download helpers
     /**
-     * "Tự tải ngay sau khi cài": the default Vietnamese voice pack and the Vietnamese translation model
-     * download automatically as soon as AniSub runs (service bind or app launch), without a consent
-     * prompt; progress shows in settings and CAPABILITIES. Failures retry with backoff. The voice is
-     * re-fetched whenever it is missing; the model only on the first run (later on demand).
+     * Creates retry controllers for downloads that a user has explicitly started. Construction of the
+     * service or opening settings never starts a network transfer. The controllers remain available for
+     * an explicit future opt-in, but are not kicked at startup.
      */
     private void startAutoDownloads() {
         voiceAuto = new AutoDownloader(new AutoDownloader.Target() {
             public boolean installed() { return voices != null && voices.installed() != null; }
             public boolean busy() { return anyPackBusy(); }
-            public boolean start() { return voices != null && voices.download(true); }
+            public boolean start() {
+                synchronized (RuntimeHost.this) {
+                    boolean started = !storeResetting && voices != null && voices.download(true);
+                    if (started) autoVoiceInFlight = true;
+                    return started;
+                }
+            }
         }, main::postDelayed);
         modelAuto = new AutoDownloader(new AutoDownloader.Target() {
             public boolean installed() { return prefs.getBoolean(KEY_FIRST_RUN_MODEL, false) || translation.modelReady(LanguageTags.VI); }
@@ -133,7 +143,11 @@ public final class RuntimeHost {
                 });
             }
         }, main::postDelayed);
-        main.post(() -> { voiceAuto.kick(); if (translation.available()) modelAuto.kick(); });
+        // Manual pack/model operations also report completion through these callbacks. Keep both
+        // retry controllers inert until an explicit opt-in path resumes and kicks them; otherwise
+        // a failed user-started download could silently become an automatic retry.
+        voiceAuto.pause();
+        modelAuto.pause();
     }
 
     /** A pack manager reported a change: detect the end of the default pack's download. */
@@ -141,25 +155,27 @@ public final class RuntimeHost {
         main.post(() -> {
             boolean busy = voices != null && voices.busy();
             if (voiceWasBusy && !busy && voiceAuto != null) voiceAuto.finished(voices.installed() != null);
+            if (!busy) autoVoiceInFlight = false;
             voiceWasBusy = busy;
         });
     }
 
-    /** The default voice download in progress was started automatically (no consent prompt shown). */
-    public boolean autoDownloadingDefault() { return voices != null && voices.busy() && voices.installed() == null; }
+    /** True only while the optional retry controller itself owns a previously consented download. */
+    public boolean autoDownloadingDefault() { return autoVoiceInFlight && voices != null && voices.busy() && voices.installed() == null; }
     /** The user cancelled the automatic download: no retries until the next start. */
     public void pauseAutoVoice() { if (voiceAuto != null) voiceAuto.pause(); }
     public void resumeAutoVoice() { if (voiceAuto != null) voiceAuto.resume(); }
 
-    public boolean autoDownloadModels() { return prefs.getBoolean(KEY_AUTO_MODELS, true); }
+    public boolean autoDownloadModels() { return prefs.getBoolean(KEY_AUTO_MODELS, false); }
     public void setAutoDownloadModels(boolean on) { prefs.edit().putBoolean(KEY_AUTO_MODELS, on).apply(); changed(); }
 
     /** Starts one ML Kit model download when the engine runs, nothing else downloads and space allows. */
-    public boolean startModelDownload(String lang, MlKitTranslation.Done done) {
-        return canAutoDownloadModel() && translation.download(lang, done);
+    public synchronized boolean startModelDownload(String lang, MlKitTranslation.Done done) {
+        return !storeResetting && canAutoDownloadModel() && translation.download(lang, done);
     }
     public boolean canAutoDownloadModel() {
-        return translation.available() && !translation.busy() && app.getNoBackupFilesDir().getUsableSpace() >= MODEL_SPACE_BYTES;
+        return !storeResetting && translation.available() && !translation.busy()
+                && app.getNoBackupFilesDir().getUsableSpace() >= MODEL_SPACE_BYTES;
     }
 
     @SuppressWarnings("deprecation")
@@ -167,7 +183,10 @@ public final class RuntimeHost {
 
     private void openStore() {
         try {
-            File root = new File(app.getFilesDir(), "voices").getCanonicalFile();
+            File filesRoot = app.getFilesDir().getCanonicalFile();
+            File requested = new File(filesRoot, "voices");
+            File root = requested.getCanonicalFile();
+            if (!requested.getAbsoluteFile().equals(root)) throw new IOException("redirected voice store");
             ModelStore store = new ModelStore(root, new StorageBudget(StorageBudget.DEFAULT_QUOTA), new IntegrityVerifier(),
                     System::currentTimeMillis, point -> { });
             modelStore = store;
@@ -175,7 +194,8 @@ public final class RuntimeHost {
             VoicePackManager.FileFetcher source = DebugSources.wrap(new SystemDownloadFetcher(app, "AniSub/" + versionName), app);
             Map<String, VoicePackManager> byLanguage = new LinkedHashMap<>();
             for (VoiceCatalog.Pack pack : catalog.packs) {
-                byLanguage.put(pack.id, new VoicePackManager(store, catalog, pack.id, source, this::smokeTest, s -> { changed(); packChanged(); }));
+                byLanguage.put(pack.id, new VoicePackManager(store, catalog, pack.id, source, this::smokeTest,
+                        s -> { changed(); packChanged(); }, this::packCompatible));
             }
             packs = Collections.unmodifiableMap(byLanguage);
             voices = catalog.defaultPack()==null?null:byLanguage.get(catalog.defaultPack().id);
@@ -214,6 +234,13 @@ public final class RuntimeHost {
         }catch(InterruptedException e){Thread.currentThread().interrupt();return "CANCELLED";}
     }
 
+    /** Reject an impossible pack before it consumes network, staging space or a registry slot. */
+    private boolean packCompatible(VoiceCatalog.Pack pack) {
+        if (pack == null) return false;
+        String abi = ModelCompatibility.selectAbi(pack.manifest(), Build.SUPPORTED_ABIS);
+        return ModelCompatibility.check(pack.manifest(), Build.VERSION.SDK_INT, abi, pack.engine, 1).compatible();
+    }
+
     /** The Vietnamese (minor 1) pack manager, or null when the store is unusable. */
     public VoicePackManager voices() { return voices; }
     /** The pack manager of a voice language, or null. */
@@ -237,9 +264,9 @@ public final class RuntimeHost {
     public String versionName() { return versionName; }
     public long versionCode() { return versionCode; }
     public boolean sessionActive() { return sessionActive; }
-    public boolean beginSession(){if(catalogApplying||!residency.session())return false;cancelPreview();sessionActive=true;changed();return true;}
+    public synchronized boolean beginSession(){if(storeResetting||catalogApplying||!residency.session())return false;cancelPreview();sessionActive=true;changed();return true;}
     public void setSessionActive(boolean active) { sessionActive = active; if(!active)residency.end(ResidencyGate.Owner.SESSION); changed(); }
-    public boolean beginPreview(Runnable cancel){if(catalogApplying||anyPackBusy()||!residency.preview())return false;previewCancelled=cancel;changed();return true;}
+    public synchronized boolean beginPreview(Runnable cancel){if(storeResetting||catalogApplying||anyPackBusy()||!residency.preview())return false;previewCancelled=cancel;changed();return true;}
     public void endPreview(){previewCancelled=null;residency.end(ResidencyGate.Owner.PREVIEW);changed();}
     public boolean previewActive(){return residency.owner()==ResidencyGate.Owner.PREVIEW;}
     public void cancelPreview(){Runnable old=previewCancelled;previewCancelled=null;systemVoices.stop();if(old!=null)old.run();residency.end(ResidencyGate.Owner.PREVIEW);}
@@ -259,23 +286,31 @@ public final class RuntimeHost {
         if(!enabled&&!r.canDisable(id))return "LAST_DEFAULT_VOICE";settings.setVoiceEnabled(id,enabled);if(!enabled)repairDefault(r,e,null);changed();return null;}}
     private void repairDefault(VoiceRegistry r,VoiceRegistry.Entry e,String removedPack){if(e.id.equals(settings.defaultVoice(e.kind.name(),e.language))){VoiceRegistry.Entry next=r.replacement(e,removedPack);settings.setDefaultVoice(e.kind.name(),e.language,next==null?null:next.id);}}
     /** Checks under the gate, then deletes on the caller's thread holding MAINTENANCE (no session/preview can start); never IO under the monitor. */
-    public String deletePack(String id){
+    public synchronized String deletePack(String id){
         VoiceRegistry r;VoicePackManager m;
-        synchronized(residency){r=registry();if(sessionActive||previewActive()||anyPackBusy()||!r.canDeletePack(id))return "IN_USE";
+        synchronized(residency){r=registry();if(storeResetting||sessionActive||previewActive()||anyPackBusy()||!r.canDeletePack(id))return "IN_USE";
             m=packs.get(id);if(m==null)return "UNSUPPORTED";if(!residency.maintenance())return "IN_USE";}
         String result;
         try{result=m.delete();}finally{residency.end(ResidencyGate.Owner.MAINTENANCE);}
         synchronized(residency){if(result==null)for(VoiceRegistry.Entry e:r.all())if(id.equals(e.packId))repairDefault(r,e,id);}
         changed();return result;}
     /** Bulk cleanup must not remove any effective language default, even if Settings changed meanwhile. */
-    public String deletePackUnlessDefault(String id){synchronized(residency){VoiceRegistry r=registry();
-        for(VoiceRegistry.Entry entry:r.all())if(id.equals(entry.packId)){
-            VoiceRegistry.Entry chosen=r.defaultVoice(entry.kind,entry.language);
-            if(chosen!=null&&id.equals(chosen.packId))return "IN_USE";
+    public String deletePackUnlessDefault(String id){
+        synchronized(residency){VoiceRegistry r=registry();
+            for(VoiceRegistry.Entry entry:r.all())if(id.equals(entry.packId)){
+                VoiceRegistry.Entry chosen=r.defaultVoice(entry.kind,entry.language);
+                if(chosen!=null&&id.equals(chosen.packId))return "IN_USE";
+            }
         }
         return deletePack(id);
-    }}
-    public boolean downloadPack(String id){VoicePackManager m=packs.get(id);return !catalogApplying&&!sessionActive&&!previewActive()&&!anyPackBusy()&&m!=null&&m.download(true);}
+    }
+    public synchronized boolean downloadPack(String id){
+        synchronized(residency){
+            if(residency.owner() != ResidencyGate.Owner.IDLE)return false;
+            VoicePackManager m=packs.get(id);
+            return !storeResetting&&!catalogApplying&&!sessionActive&&!previewActive()&&!anyPackBusy()&&m!=null&&m.download(true);
+        }
+    }
 
     public static final class StorageSnapshot {
         public final long voiceBytes, cacheBytes, freeBytes, otherPrivateBytes;
@@ -301,9 +336,9 @@ public final class RuntimeHost {
                 com.anisub.runtime.models.StorageInventory.bytes(app.getCacheDir()), app.getFilesDir().getUsableSpace(), other, usage);
     }
     /** Call off the UI thread after explicit confirmation. Never enters the model store or persistent catalog. */
-    public String clearSafeCache() {
+    public synchronized String clearSafeCache() {
         synchronized (residency) {
-            if (catalogApplying || catalogs!=null&&catalogs.busy() || sessionActive || previewActive() || anyPackBusy()
+            if (storeResetting || catalogApplying || catalogs!=null&&catalogs.busy() || sessionActive || previewActive() || anyPackBusy()
                     || translation.busy() || engine!=null&&engine.state()!=AiSpeechEngine.State.IDLE || !residency.maintenance()) return "IN_USE";
         }
         try { com.anisub.runtime.models.StorageInventory.clearCache(app.getCacheDir()); return null; }
@@ -325,15 +360,30 @@ public final class RuntimeHost {
 
     /** User-initiated recovery when the private store cannot be opened. Only AniSub's own data. */
     public synchronized boolean resetStore() {
-        if(sessionActive||previewActive()||anyPackBusy()||engine!=null&&engine.state()!=AiSpeechEngine.State.IDLE)return false;
-        if (engine != null) engine.unload();
-        for (VoicePackManager m : packs.values()) m.shutdown();
-        File root = new File(app.getFilesDir(), "voices");
-        deleteTree(root, 0);
-        openStore();
-        changed();
-        if (voiceAuto != null) voiceAuto.resume();
-        return voices != null;
+        if (storeResetting || catalogApplying || catalogs != null && catalogs.busy()
+                || sessionActive || previewActive() || anyPackBusy()
+                || engine != null && engine.state() != AiSpeechEngine.State.IDLE) return false;
+        storeResetting = true;
+        if (engine != null) {
+            // releaseThen orders native release before deleting the voice root and retires the
+            // old loader before the replacement runtime is created.
+            engine.releaseThen(() -> main.post(this::completeStoreReset));
+            return true;
+        }
+        return completeStoreReset();
+    }
+
+    private boolean completeStoreReset() {
+        synchronized (this) {
+            if (!storeResetting) return false;
+            for (VoicePackManager m : packs.values()) m.shutdown();
+            File root = new File(app.getFilesDir(), "voices");
+            deleteTree(root, 0);
+            openStore();
+            storeResetting = false;
+            changed();
+            return voices != null;
+        }
     }
 
     private static void deleteTree(File f, int depth) {
@@ -350,8 +400,8 @@ public final class RuntimeHost {
     public void removeListener(Runnable r) { listeners.remove(r); }
     private void changed() { main.post(() -> { for (Runnable r : listeners) r.run(); applyCatalogWhenIdle(); }); }
     public String catalogState(){return catalogState;}
-    public boolean refreshCatalog(){synchronized(residency){
-        if(catalogs==null||sessionActive||previewActive()||anyPackBusy())return false;
+    public synchronized boolean refreshCatalog(){synchronized(residency){
+        if(catalogs==null||storeResetting||sessionActive||previewActive()||anyPackBusy())return false;
         final long token=catalogs.begin();if(token<0)return false;catalogState="Đang kiểm tra catalog…";changed();
         catalogWorker.execute(()->{File file=new File(app.getCacheDir(),"catalog-download.json");try{
             String error=new SystemDownloadFetcher(app,"AniSub/"+versionName).fetch(CatalogRepository.URL,file,VoiceCatalog.MAX_BYTES,b->{},()->!catalogs.busy());
@@ -364,12 +414,14 @@ public final class RuntimeHost {
         }catch(Exception ignored){catalogs.failed(token);catalogState="Không cập nhật được; giữ catalog đã kiểm tra";}
         finally{file.delete();changed();}});return true;}
     }
-    private void applyCatalogWhenIdle(){
-        if(catalogs==null||catalogApplying||catalogs.current()==catalog||sessionActive||previewActive()||anyPackBusy()||residency.owner()!=ResidencyGate.Owner.IDLE)return;
+    private synchronized void applyCatalogWhenIdle(){
+        if(catalogs==null||catalogApplying||storeResetting||catalogs.current()==catalog||sessionActive||previewActive()||anyPackBusy()||residency.owner()!=ResidencyGate.Owner.IDLE)return;
         catalogApplying=true;final VoiceCatalog next=catalogs.current();
-        Runnable apply=()->main.post(()->{if(sessionActive||previewActive()||anyPackBusy()){catalogApplying=false;return;}
-            for(VoicePackManager m:packs.values())m.shutdown();catalog=next;openStore();catalogApplying=false;catalogState="Catalog phiên bản "+catalog.catalogVersion;changed();});
-        if(engine!=null)engine.unloadThen(apply);else apply.run();
+        Runnable apply=()->main.post(()->{synchronized (RuntimeHost.this) {
+            if(storeResetting||sessionActive||previewActive()||anyPackBusy()){catalogApplying=false;return;}
+            for(VoicePackManager m:packs.values())m.shutdown();catalog=next;openStore();catalogApplying=false;catalogState="Catalog phiên bản "+catalog.catalogVersion;changed();
+        }});
+        if(engine!=null)engine.releaseThen(apply);else apply.run();
     }
 
     /** True when AniBox is installed and signed with the same certificate as AniSub. */

@@ -1,10 +1,15 @@
 package com.anisub.runtime;
 
 import android.app.Activity;
+import android.annotation.SuppressLint;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.view.View;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -17,6 +22,8 @@ import android.util.Log;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import com.anisub.runtime.ai.AiSpeechEngine;
+import com.anisub.runtime.input.HardSubtitleOcr;
+import com.anisub.runtime.input.SubtitleInputPipeline;
 import com.anisub.runtime.translate.CueTimeline;
 import com.anisub.runtime.translate.LanguageTags;
 import com.anisub.runtime.translate.MlKitTranslation;
@@ -41,8 +48,10 @@ import org.json.JSONObject;
  *
  * <pre>
  * adb shell am start -n com.anisub.runtime/.DebugHarnessActivity --es cmd status
- *   cmd = status | install-pack (--es lang en) | mlkit-download (--es lang vi) | translate (--es from en --es to vi)
- *       | speak (--es lang vi|en [--es text "..."]) | session (--es from en --es to vi [--ei cues 20]) | cleanup
+ *   cmd = status | open-gpui | install-pack (--es lang en) | install-pack-id (--es pack vi-vivos-x-low)
+ *       | mlkit-download (--es lang vi) | translate (--es from en --es to vi)
+ *       | speak (--es lang vi|en [--es text "..."] [--es voice vivos-x-low-0])
+ *       | delete-pack-id (--es pack vi-vivos-x-low) | session (--es from en --es to vi [--ei cues 20]) | cleanup
  * </pre>
  * install-pack / mlkit-download act as the tester's consent on a test device (never in the user flow).
  */
@@ -101,12 +110,20 @@ public final class DebugHarnessActivity extends Activity {
         try {
             switch (cmd) {
                 case "status": status(); break;
+                case "open-gpui":
+                    // Debug-only owner seam: production NativeActivity remains non-exported.
+                    startActivity(new Intent(this, android.app.NativeActivity.class));
+                    break;
                 case "install-pack": installPack(arg(intent, "lang", "en")); break;
+                case "install-pack-id": installPackId(arg(intent, "pack", "")); break;
+                case "delete-pack-id": deletePackId(arg(intent, "pack", "")); break;
                 case "mlkit-download": mlkitDownload(arg(intent, "lang", "vi")); break;
                 case "translate": translateSamples(arg(intent, "from", "en"), arg(intent, "to", "vi")); break;
-                case "speak": speak(arg(intent, "lang", "vi"), intent.getStringExtra("text")); break;
-                case "session": timelineFlag = intent.getBooleanExtra("timeline", true); session(arg(intent, "from", "en"), arg(intent, "to", "vi"), intent.getIntExtra("cues", 20)); break;
+                case "speak": speak(arg(intent, "lang", "vi"), intent.getStringExtra("text"), intent.getStringExtra("voice")); break;
+                case "session": launchContractClient(arg(intent, "from", "en"), arg(intent, "to", "vi"), intent.getIntExtra("cues", 20)); break;
                 case "cleanup": cleanup(); break;
+                case "ocr-fixture": ocrFixture(); break;
+                case "screen-fixture": screenFixture(); break;
                 case "dm-probe": dmProbe(arg(intent, "lang", "vi"), intent.getStringExtra("voiceId")); break;
                 case "sim-first-run": simFirstRun(); break;
                 case "restore-first-run": restoreFirstRun(); break;
@@ -147,11 +164,88 @@ public final class DebugHarnessActivity extends Activity {
         }, 500);
     }
 
+    /** Debug-only install path for a non-default catalog candidate, e.g. a benchmark voice. */
+    private void installPackId(final String id) {
+        final VoicePackManager m = host.pack(id);
+        if (m == null) { log("no pack " + id); return; }
+        final long t0 = SystemClock.elapsedRealtime();
+        log("install-pack-id " + id + " started=" + host.downloadPack(id));
+        main.postDelayed(new Runnable() {
+            public void run() {
+                VoicePackManager.Status s = m.status();
+                log("pack " + id + " " + s.state + " " + s.doneBytes + "/" + s.totalBytes + (s.error == null ? "" : " error=" + s.error));
+                if (s.state == VoicePackManager.State.DOWNLOADING || s.state == VoicePackManager.State.VERIFYING) main.postDelayed(this, 1000);
+                else log("install-pack-id done in " + (SystemClock.elapsedRealtime() - t0) + " ms");
+            }
+        }, 500);
+    }
+
+    /** Debug-only cleanup for a temporary benchmark pack after the engine lease is released. */
+    private void deletePackId(final String id) {
+        Runnable delete = () -> log("delete-pack-id " + id + " result=" + host.deletePack(id));
+        if (host.engine() != null) host.engine().unloadThen(delete); else delete.run();
+    }
+
     private void mlkitDownload(String lang) {
         final long t0 = SystemClock.elapsedRealtime();
         boolean started = host.translation().download(lang, ok -> log("mlkit-download " + lang + " ok=" + ok + " in "
                 + (SystemClock.elapsedRealtime() - t0) + " ms; error=" + host.translation().lastDownloadError() + " models=" + host.translation().models()));
         log("mlkit-download " + lang + " started=" + started + " available=" + host.translation().available() + " reason=" + host.translation().unavailableReason());
+    }
+
+    /** Debug-only bundled OCR smoke fixture; diagnostics never print the recognized line. */
+    private void ocrFixture() {
+        final Bitmap bitmap = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(Color.BLACK);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(Color.WHITE); paint.setTextSize(48f);
+        canvas.drawText("你好，世界", 80f, 310f, paint);
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 210, 640, 360);
+        SubtitleInputPipeline.FrameSample sample = new SubtitleInputPipeline.FrameSample(
+                "debug-ocr", 1L, 0L, bitmap.getWidth(), bitmap.getHeight(),
+                bitmap.getRowBytes() * bitmap.getHeight(), roi, true, true);
+        HardSubtitleOcr ocr = new HardSubtitleOcr(pipeline);
+        ocr.recognize(bitmap, sample, new HardSubtitleOcr.Callback() {
+            public void onAccepted(SubtitleInputPipeline.Outcome outcome) {
+                log("ocr-fixture accepted=true confidence=" + outcome.cue.confidence);
+                ocr.close(); bitmap.recycle();
+            }
+            public void onRejected(SubtitleInputPipeline.Decision decision) {
+                log("ocr-fixture accepted=false decision=" + decision);
+                ocr.close(); bitmap.recycle();
+            }
+        });
+    }
+
+    /** Debug-only burned-in subtitle surface for the consented MediaProjection path. */
+    private void screenFixture() {
+        setContentView(new View(this) {
+            private final Paint background = new Paint();
+            private final Paint subtitle = new Paint(Paint.ANTI_ALIAS_FLAG);
+            {
+                background.setColor(Color.BLACK);
+                subtitle.setColor(Color.WHITE);
+                // MediaProjection mirrors the 1920x1080 TV at 0.5x (960x540); keep
+                // the fixture glyphs large enough for the bundled Hani recognizer.
+                subtitle.setTextSize(96f);
+                subtitle.setTextAlign(Paint.Align.CENTER);
+                subtitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                setBackgroundColor(Color.BLACK);
+            }
+
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                canvas.drawRect(0, 0, getWidth(), getHeight(), background);
+                canvas.drawText("本集字幕测试", getWidth() / 2f, getHeight() * .84f, subtitle);
+                postInvalidateDelayed(250L);
+            }
+        });
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        log("screen-fixture rendered");
     }
 
     /** Translates every sample once (serially), logging per-cue latency; then again (cache-free pair warm). */
@@ -164,9 +258,8 @@ public final class DebugHarnessActivity extends Activity {
         next[0] = (result, error) -> {
             long ms = SystemClock.elapsedRealtime() - t0[0];
             times.add(ms);
-            int k = i[0] % lines.length;
-            log(String.format(Locale.ROOT, "translate %s>%s #%d %d ms: \"%s\" -> \"%s\"%s", from, to, i[0], ms,
-                    TextCleaner.clean(lines[k]), result, error == null ? "" : " error=" + error));
+            log(String.format(Locale.ROOT, "translate %s>%s #%d %d ms: %s", from, to, i[0], ms,
+                    error == null ? "ok" : "error=" + error));
             i[0]++;
             if (i[0] < lines.length * 2 && error == null) {
                 t0[0] = SystemClock.elapsedRealtime();
@@ -180,7 +273,7 @@ public final class DebugHarnessActivity extends Activity {
     }
 
     private String speakId;
-    private void speak(final String lang, String text) {
+    private void speak(final String lang, String text, final String requestedVoice) {
         final AiSpeechEngine engine = host.engine();
         final String say = text != null ? text : LanguageTags.EN.equals(lang) ? "Hello! This is the AniSub AI narration voice, running right on your TV."
                 : "Xin chào! Đây là giọng thuyết minh AI của AniSub, chạy ngay trên TV của bạn.";
@@ -199,6 +292,11 @@ public final class DebugHarnessActivity extends Activity {
             }
         });
         speakId = null;
+        if (requestedVoice != null && !requestedVoice.isEmpty()) {
+            engine.unload();
+            engine.setVoice(requestedVoice);
+            log("speak requested voice=" + requestedVoice);
+        }
         engine.setLanguage(lang);
         if (engine.ready() && lang.equals(engine.loadedLanguage())) { speakId = "harness-" + t0; engine.speak(speakId, say, 1f); }
         else engine.load();
@@ -214,10 +312,17 @@ public final class DebugHarnessActivity extends Activity {
     /** false: plain CUES (no timeline flag); cues beyond the 5 s horizon must still be kept. */
     private boolean timelineFlag = true;
 
+    /** Launches the separately signed test client so service trust is exercised normally. */
+    private void launchContractClient(String from, String to, int count) {
+        Intent launch = getPackageManager().getLaunchIntentForPackage("com.anibox.tv.debug");
+        if (launch == null) { log("session requires the test-only apps/android/contract-client APK"); return; }
+        launch.putExtra("from", from).putExtra("to", to).putExtra("cues", Math.max(1, Math.min(32, count)));
+        startActivity(launch);
+    }
+
     /**
-     * Binds AniSubService (debug trust: own uid), OPENs an AI session {language: from, voiceLang: to},
-     * sends a whole synthetic subtitle file as CUES timeline batches BEFORE playback, then plays from
-     * 0 at 1x. Logs, per cue, how late STARTED came relative to the cue's media start.
+     * Legacy in-process session implementation retained for source history only. The public debug
+     * command now launches contract-client because an AniSub process UID must not bypass CallerPolicy.
      */
     private void session(final String from, final String to, final int count) {
         sessionId = "harness-" + SystemClock.elapsedRealtime();
@@ -236,7 +341,11 @@ public final class DebugHarnessActivity extends Activity {
                         startedLate.put(cue, late);
                         log("<- STARTED " + cue + " media=" + media + " ms, cueStart=" + cueStart.get(cue) + ", late=" + late + " ms");
                     } else if ("FINISHED".equals(type)) { finished++; log("<- FINISHED " + cue + (r.has("code") ? " " + r.getString("code") : "")); }
-                    else { if ("ERROR".equals(type)) errors++; log("<- " + p); }
+                    else {
+                        if ("ERROR".equals(type)) errors++;
+                        String code = r.optString("code", "");
+                        log("<- " + type + (code.isEmpty() ? "" : " code=" + code));
+                    }
                 } catch (JSONException e) { log("bad reply"); }
             }
         });
@@ -335,8 +444,10 @@ public final class DebugHarnessActivity extends Activity {
     /**
      * Simulates a fresh install WITHOUT deleting the owner's data: the voice store is moved aside to
      * files/voices.harness-bak and the first-run flag cleared, then the process exits. The next start
-     * (open AniSub) runs the real first-run automatic downloads. restore-first-run puts it back.
+     * (open AniSub) verifies that no first-run network transfer occurs before explicit user consent.
+     * restore-first-run puts the owner's data back.
      */
+    @SuppressLint("ApplySharedPref")
     private void simFirstRun() {
         if (host.engine() != null) host.engine().unload();
         File voices = new File(getFilesDir(), "voices"), bak = new File(getFilesDir(), "voices.harness-bak");

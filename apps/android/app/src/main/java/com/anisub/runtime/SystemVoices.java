@@ -156,7 +156,7 @@ public final class SystemVoices {
                 File file=File.createTempFile("system-pitch-",".wav",app.getCacheDir());
                 Measurement work=new Measurement("system-pitch-"+(++previewSerial),selected.id,file,callback);
                 measurement=work;
-                work.watchdog=measurementWorker.scheduleAtFixedRate(()->checkMeasurement(work),200,200,TimeUnit.MILLISECONDS);
+                work.watchdog=measurementWorker.scheduleWithFixedDelay(()->checkMeasurement(work),200,200,TimeUnit.MILLISECONDS);
                 if(tts.synthesizeToFile(phrase,new Bundle(),file,work.utteranceId)==TextToSpeech.SUCCESS)return true;
                 measurement=null;work.watchdog.cancel(false);file.delete();return false;
             }

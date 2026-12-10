@@ -1,5 +1,14 @@
 # AniSub canonical system design
 
+> **Current-state reconciliation — 2026-12-03:** The historical paragraphs in
+> this document describe the earlier Android minor-1/system-TTS test companion.
+> The checked-out implementation has advanced to Messenger major 1/minor 2
+> with AI voice packs, ML Kit translation, timeline handling, `ModelStore` and
+> `VoicePackManager`. For current Android behavior, use
+> [android-addon-contract.md](android-addon-contract.md),
+> [apps/android/README.md](../apps/android/README.md), source and the latest
+> roadmap evidence. Historical claims below are not release evidence.
+
 Status: canonical boundaries v0.3, 2026-10-07. Windows prototype exists. Android ships the
 major 1 / minor 1 contract with on-device AI narration (sherpa-onnx + Piper vais1000, consented
 verified voice pack) plus the legacy system-TTS test; see android-addon-contract.md. P650 pending.
@@ -11,6 +20,14 @@ the [M1 implementation plan](superpowers/plans/2026-10-07-android-m1.md) awaits 
 proposed AI major 2. These Android wire limits override the older provisional semantic-fixture
 budgets below for Android only; Node fixture remains a separate protocol implementation.
 AniSub owns standalone runtime work; Claude owns AniBox addon. Do not edit AniBox in this scope.
+
+Current GPUI observer projection (2026-12-06): the owner APK decoder maps the
+optional `voices.<lang>.updateAvailable` marker to a bounded `UPDATE_AVAILABLE`
+state. Rust/GPUI renders an informational update message and exposes only the
+bounded local `OpenSettings` route for voice/model maintenance; update,
+download, and delete actions remain in the Java settings owner surface. This is
+additive to major 1/minor 2 and does not expose raw capability JSON or subtitle
+content across JNI.
 
 Windows native prototype now additionally uses WPF/MediaElement and a persistent local Python
 worker with pinned EN→VI and Vietnamese Nano models. This is a vertical slice, not the canonical
@@ -77,7 +94,7 @@ support, including API 23, is a validation target and not an assertion of model 
 | core | session state, routing, cancellation, media-clock scheduling | Binder, HTTP, model implementations |
 | providers | engine-specific conversion and inference | playback control, session lifetime |
 | model-manager | model manifests, integrity, storage, load leases | choosing subtitle input or language |
-| apps/android | service lifetime, caller trust, permission UX, Android transport | inference policy inside UI/service callbacks |
+| apps/android | service lifetime, caller trust, permission UX, Android transport, bounded OCR/ASR input admission, consented MediaProjection hardsub producer | AniBox player/source changes, hard-sub masking, inference policy inside UI callbacks |
 | apps/desktop | local host, settings, diagnostic harness | changing protocol semantics |
 | tests | fixtures and evidence | production fallback decisions |
 
@@ -116,9 +133,11 @@ Prefer one input path at a time to prevent duplicate captions/speech. Preserve o
 language, timestamps, provenance, confidence and any user edits alongside derived results.
 
 Hard subtitles cannot be read from another app without an explicitly designed capture path.
-Android MediaProjection/platform playback capture availability, permission and protected-content
-limits must be checked in the host implementation. No fallback architecture assumes access to
-decoded frames or audio from arbitrary apps. Future cooperating clients may supply permitted input.
+AniSub's Android path now uses explicit MediaProjection consent, a bounded lower-screen ROI,
+a 250 ms minimum sample interval, latest-frame admission and one OCR request in flight.
+Protected-content and display/permission failures fail closed. This producer does not mask the
+original hard subtitle and does not change AniBox's player/source/provider. Exact A/V behavior
+still requires a live replay with a playable source and is not inferred from unit tests.
 
 ## Session and cancellation
 
@@ -183,6 +202,12 @@ checks, then atomically promote only for new sessions. Active sessions retain th
 the old version. Failed candidates remain quarantined; keep a last-known-good version within
 quota and allow explicit rollback. Missing storage or an incompatible update leaves the existing
 version usable. Catalog checks/installation cannot compete with active video workloads by default.
+
+The Android composition root now performs the compatibility decision twice at
+separate trust boundaries: `RuntimeHost.packCompatible` rejects an impossible
+pack before network/staging admission, and `AiSpeechEngine` plus native smoke
+re-check the installed manifest immediately before provider use. A preflight
+failure is fail-closed and does not delete or replace an installed version.
 
 ## Research-informed provider constraints
 

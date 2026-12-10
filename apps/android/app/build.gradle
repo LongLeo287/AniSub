@@ -17,6 +17,34 @@ def packagedAbis = emulatorAbi ? releaseAbis + [emulatorAbi.toString()] : releas
 def keystoreProps = new Properties()
 def keystoreFile = rootProject.file('keystore.properties')
 if (keystoreFile.isFile()) keystoreFile.withInputStream { keystoreProps.load(it) }
+def signingEnvRaw = [
+    storeFile: System.getenv('ANISUB_RELEASE_STORE_FILE'),
+    storePassword: System.getenv('ANISUB_RELEASE_STORE_PASSWORD'),
+    keyAlias: System.getenv('ANISUB_RELEASE_KEY_ALIAS'),
+    keyPassword: System.getenv('ANISUB_RELEASE_KEY_PASSWORD'),
+]
+def signingEnvPresent = signingEnvRaw.values().any { it != null }
+def signingEnvValues = signingEnvRaw.collectEntries { key, value -> [(key): value?.trim()] }
+def signingEnvComplete = signingEnvValues.values().every { it != null && !it.isEmpty() }
+if (signingEnvPresent && !signingEnvComplete) {
+    throw new GradleException('Incomplete AniSub release signing environment; set all four ANISUB_RELEASE_* values')
+}
+def releaseSigningValues = signingEnvPresent ? signingEnvValues : [
+    storeFile: keystoreProps['storeFile']?.toString()?.trim(),
+    storePassword: keystoreProps['storePassword']?.toString()?.trim(),
+    keyAlias: keystoreProps['keyAlias']?.toString()?.trim(),
+    keyPassword: keystoreProps['keyPassword']?.toString()?.trim(),
+]
+def releaseStoreFile = releaseSigningValues.storeFile
+def releaseStorePassword = releaseSigningValues.storePassword
+def releaseKeyAlias = releaseSigningValues.keyAlias
+def releaseKeyPassword = releaseSigningValues.keyPassword
+def releaseSigningFields = [releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword]
+def releaseSigningConfigured = releaseSigningFields.every { it != null && !it.isEmpty() }
+def releaseSigningRequested = releaseSigningFields.any { it != null && !it.isEmpty() }
+if (releaseSigningRequested && !releaseSigningConfigured) {
+    throw new GradleException('Incomplete AniSub release signing configuration; set all four ANISUB_RELEASE_* values')
+}
 
 android {
     namespace 'com.anisub.runtime'
@@ -26,12 +54,12 @@ android {
     // AniBox's installer verifies readable signers.
     signingConfigs {
         debug { enableV1Signing true; enableV2Signing true }
-        if (keystoreProps['storeFile']) {
+        if (releaseSigningConfigured) {
             release {
-                storeFile rootProject.file(keystoreProps['storeFile'])
-                storePassword keystoreProps['storePassword']
-                keyAlias keystoreProps['keyAlias']
-                keyPassword keystoreProps['keyPassword']
+                storeFile rootProject.file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
                 enableV1Signing true; enableV2Signing true
             }
         }
@@ -44,7 +72,9 @@ android {
         versionName '0.4.0'
         ndk { abiFilters(*packagedAbis) }
     }
-    sourceSets { main { jniLibs.srcDirs = [rootProject.file('native/jniLibs')] } }
+    // The GPUI NativeActivity is part of the owner APK. It is intentionally not a second
+    // application/package, so CallerPolicy can keep its exact external AniBox allow-list.
+    sourceSets { main { jniLibs.srcDirs = [rootProject.file('native/jniLibs'), rootProject.file('../gpui-android/app/src/main/jniLibs')] } }
     // Compressed .so in the APK keeps the Downloader/AniBox download small (extracted on install).
     packaging { jniLibs { useLegacyPackaging = true } }
     buildTypes {
@@ -55,7 +85,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (keystoreProps['storeFile']) signingConfig signingConfigs.release
+            if (releaseSigningConfigured) signingConfig signingConfigs.release
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
@@ -67,7 +97,19 @@ android {
 // Refuse to package unverified native code: every packaged .so must match its pinned digest.
 tasks.register('verifyNativeLibs') {
     inputs.file(rootProject.file('native-artifacts.json'))
+    inputs.files(packagedAbis.collect { abi -> rootProject.file("native/jniLibs/${abi}") })
     doLast {
+        def expectedNativeFiles = nativeSpec.libraries.findAll { packagedAbis.contains(it.abi) }
+                .collect { "${it.abi}/${it.file}" } as Set
+        packagedAbis.unique(false).each { abi ->
+            def abiDir = rootProject.file("native/jniLibs/${abi}")
+            abiDir.listFiles()?.findAll { it.isFile() }.each { file ->
+                def key = "${abi}/${file.name}"
+                if (!expectedNativeFiles.contains(key)) {
+                    throw new GradleException("Unexpected native library: ${key}")
+                }
+            }
+        }
         nativeSpec.libraries.findAll { packagedAbis.contains(it.abi) }.each { lib ->
             def f = rootProject.file("native/jniLibs/${lib.abi}/${lib.file}")
             if (!f.isFile()) throw new GradleException("Missing ${lib.abi}/${lib.file}: run tools/fetch-native.ps1")
@@ -76,7 +118,72 @@ tasks.register('verifyNativeLibs') {
         }
     }
 }
-tasks.named('preBuild') { dependsOn 'verifyNativeLibs' }
+// GPUI is packaged in the owner APK too. Require both pinned libraries for every selected ABI;
+// filtering manifest entries alone would silently accept an omitted ABI/library pair.
+tasks.register('verifyGpuiNativeLibs') {
+    def manifest = rootProject.file('gpui-native-artifacts.json')
+    def nativeDir = rootProject.file('../gpui-android/app/src/main/jniLibs')
+    def requiredLibraries = ['libanisub_gpui.so', 'libgpui_mobile.so']
+    inputs.file(manifest)
+    inputs.property('packagedAbis', packagedAbis)
+    inputs.files(packagedAbis.collect { abi -> new File(nativeDir, abi) })
+    inputs.files(packagedAbis.collectMany { abi ->
+        requiredLibraries.collect { name -> new File(nativeDir, "${abi}/${name}") }
+    })
+    doLast {
+        def spec = new JsonSlurper().parse(manifest)
+        if (spec.schemaVersion != 1 || !(spec.libraries instanceof List)) {
+            throw new GradleException('Invalid GPUI native integrity manifest')
+        }
+        def gpuiSource = rootProject.file('../gpui-android/src/lib.rs')
+        if (!gpuiSource.isFile()) throw new GradleException('Missing GPUI Rust source')
+        def sourceDigest = MessageDigest.getInstance('SHA-256').digest(gpuiSource.bytes).encodeHex().toString()
+        if (spec.sourceSha256 != sourceDigest) {
+            throw new GradleException("Source SHA-256 mismatch for GPUI native artifacts")
+        }
+        def expectedGpuiFiles = packagedAbis.unique(false).collectMany { abi ->
+            requiredLibraries.collect { name -> "${abi}/${name}" }
+        } as Set
+        packagedAbis.unique(false).each { abi ->
+            def abiDir = new File(nativeDir, abi)
+            abiDir.listFiles()?.findAll { it.isFile() }.each { file ->
+                def key = "${abi}/${file.name}"
+                if (!expectedGpuiFiles.contains(key)) {
+                    throw new GradleException("Unexpected GPUI native library: ${key}")
+                }
+            }
+        }
+        packagedAbis.unique(false).each { abi ->
+            requiredLibraries.each { name ->
+                def entries = spec.libraries.findAll { it.abi == abi && it.file == name }
+                if (entries.size() != 1) {
+                    throw new GradleException("Expected one GPUI integrity entry for ${abi}/${name}")
+                }
+                def lib = entries.first()
+                if (!(lib.bytes instanceof Number) || lib.bytes <= 0
+                        || !(lib.sha256 instanceof String) || !(lib.sha256 ==~ /[0-9a-f]{64}/)) {
+                    throw new GradleException("Invalid GPUI integrity entry for ${abi}/${name}")
+                }
+                def f = new File(nativeDir, "${abi}/${name}")
+                if (!f.isFile()) throw new GradleException("Missing GPUI native library: ${abi}/${name}")
+                if (f.length() != (lib.bytes as long)) {
+                    throw new GradleException("Size mismatch for GPUI native library: ${abi}/${name}")
+                }
+                def digest = MessageDigest.getInstance('SHA-256')
+                f.withInputStream { stream ->
+                    byte[] buffer = new byte[65536]
+                    int count
+                    while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+                }
+                if (digest.digest().encodeHex().toString() != lib.sha256) {
+                    throw new GradleException("SHA-256 mismatch for GPUI native library: ${abi}/${name}")
+                }
+            }
+        }
+    }
+}
+
+tasks.named('preBuild') { dependsOn 'verifyNativeLibs', 'verifyGpuiNativeLibs' }
 
 dependencies {
     // ANISUB-004: on-device subtitle translation (owner's choice 07-10-2026: ML Kit Translate, closed source accepted
@@ -89,6 +196,11 @@ dependencies {
     // backend and start-up providers removed in the manifest. See docs/android-addon-contract.md (minor 2).
     implementation 'com.google.mlkit:translate:17.0.3'
     implementation 'com.google.mlkit:language-id:17.0.6'
+    // Bundled offline OCR for both the common Latin subtitle path and Chinese hardsubs.
+    // The capture producer remains explicit and consented; these libraries only recognize
+    // the bounded Bitmap handed to the adapter.
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }

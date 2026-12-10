@@ -5,11 +5,13 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.speech.tts.TextToSpeech;
+import android.media.projection.MediaProjectionManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.TypedValue;
@@ -59,6 +61,9 @@ public final class SettingsActivity extends Activity {
     private Row voice, rate, trStatus, trAuto, trModels, trTest, anibox, about;
     private Row managerRow, catalogRow, readingRow;
     private Row systemInstallRow, storageRow, runtimeRow;
+    private Row gpuiRow, hardSubRow;
+    private static final int HARDSUB_CAPTURE_REQUEST = 188;
+    private static final String HARDSUB_ENABLED = "hardsub_capture_enabled";
     private AlertDialog activeDialog;
     private int readingIndex, voiceActionIndex, priorityIndex;
     private String selectedVoiceId;
@@ -139,8 +144,7 @@ public final class SettingsActivity extends Activity {
         root.setBackgroundColor(BG);
         root.addView(text("AniSub · Thuyết minh AI", 30, Color.WHITE, true));
         TextView sub = text("Đọc phụ đề bằng giọng AI chạy ngay trên TV; phụ đề khác ngôn ngữ giọng đọc được dịch trên TV. "
-                + "Giọng tiếng Việt mặc định (tải từ GitHub của AniSub) và gói dịch tiếng Việt (tải từ máy chủ Google, dl.google.com) "
-                + "tự tải ngay lần đầu chạy; gói dịch khác tự tải khi cần. Sau đó dùng không cần mạng.", 16, MUTED, false);
+                + "Voice pack và gói dịch chỉ tải sau khi bạn xác nhận trong phần cài đặt; sau đó dùng không cần mạng.", 16, MUTED, false);
         sub.setPadding(0, dp(6), 0, dp(18));
         root.addView(sub);
         ScrollView scroll = new ScrollView(this);
@@ -171,9 +175,19 @@ public final class SettingsActivity extends Activity {
         trAuto = add(list, "Tự tải gói dịch khi cần");
         trModels = add(list, "Mô hình dịch");
         trTest = add(list, "Dịch thử");
+        hardSubRow = add(list, "Đọc phụ đề in hình (OCR)");
+        hardSubRow.view.setOnClickListener(v -> chooseHardSubtitleCapture());
         anibox = add(list, "Dùng trong AniBox");
         runtimeRow = add(list, "Tình trạng runtime");
         runtimeRow.info = true;
+        gpuiRow = add(list, "Mở giao diện GPUI");
+        gpuiRow.view.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(SettingsActivity.this, android.app.NativeActivity.class));
+            } catch (ActivityNotFoundException ignored) {
+                info("Chưa có giao diện GPUI", "Bản build này chưa đóng gói native GPUI.");
+            }
+        });
         storageRow = add(list, "Bộ nhớ");
         storageRow.view.setOnClickListener(v -> showStorage());
         about = add(list, "Giấy phép và giới thiệu");
@@ -206,6 +220,22 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        render();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != HARDSUB_CAPTURE_REQUEST) return;
+        if (resultCode != RESULT_OK || data == null) {
+            info("Chưa bật OCR", "Bạn chưa cấp quyền đọc màn hình. AniSub không capture khi chưa có consent.");
+            return;
+        }
+        Intent start = new Intent(this, AniSubService.class)
+                .setAction(AniSubService.ACTION_START_HARDSUB_CAPTURE)
+                .putExtra(AniSubService.EXTRA_RESULT_CODE, resultCode)
+                .putExtra(AniSubService.EXTRA_CONSENT_DATA, data);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(start); else startService(start);
+        getPreferences(MODE_PRIVATE).edit().putBoolean(HARDSUB_ENABLED, true).apply();
         render();
     }
 
@@ -403,6 +433,32 @@ public final class SettingsActivity extends Activity {
         trTest.set("Dịch thử", tv, canTrial, true);
     }
 
+    private void chooseHardSubtitleCapture() {
+        boolean enabled = getPreferences(MODE_PRIVATE).getBoolean(HARDSUB_ENABLED, false);
+        if (enabled) {
+            confirm("Tắt OCR phụ đề in hình?",
+                    "AniSub sẽ dừng MediaProjection và không đọc chữ đã in trong hình nữa.",
+                    "Tắt", () -> {
+                        startService(new Intent(this, AniSubService.class)
+                                .setAction(AniSubService.ACTION_STOP_HARDSUB_CAPTURE));
+                        getPreferences(MODE_PRIVATE).edit().putBoolean(HARDSUB_ENABLED, false).apply();
+                        render();
+                    });
+            return;
+        }
+        MediaProjectionManager manager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        if (manager == null) {
+            info("Thiết bị không hỗ trợ OCR màn hình", "Không tìm thấy MediaProjection trên thiết bị này.");
+            return;
+        }
+        confirm("Bật OCR phụ đề in hình",
+                "AniSub sẽ xin quyền đọc màn hình cho phiên này. Chỉ vùng phụ đề phía dưới được đưa vào OCR cục bộ; không ghi hình, không gửi mạng. Sau khi cho phép, quay lại AniBox.",
+                "Cho phép", () -> {
+                    try { startActivityForResult(manager.createScreenCaptureIntent(), HARDSUB_CAPTURE_REQUEST); }
+                    catch (RuntimeException error) { info("Chưa bật OCR", "Thiết bị không mở được màn hình xin quyền đọc."); }
+                });
+    }
+
     private void renderCommon() {
         managerRow.set("Danh mục giọng đọc", "Giọng AI và giọng hệ thống cục bộ · lựa chọn và tùy chỉnh riêng từng giọng", true, true);
         systemInstallRow.set("Tải giọng hệ thống", "Mở trình cài dữ liệu TTS của thiết bị; AniSub chỉ liệt kê giọng cục bộ đã cài.", true, true);
@@ -422,6 +478,11 @@ public final class SettingsActivity extends Activity {
         runtime += "\nGiọng hệ thống cục bộ đã cài: " + (SystemVoices.READY.equals(host.systemVoices().state()) ? String.valueOf(host.systemVoices().all().size())
                 : SystemVoices.INITIALIZING.equals(host.systemVoices().state()) ? "đang kiểm tra…" : "không đọc được");
         runtimeRow.set("Tình trạng runtime", runtime, false, true);
+        gpuiRow.set("Mở giao diện GPUI", "Màn hình Rust/GPUI nội bộ; chỉ mở từ AniSub và không thay đổi quyền AniBox.", true, true);
+        boolean hardEnabled = getPreferences(MODE_PRIVATE).getBoolean(HARDSUB_ENABLED, false);
+        hardSubRow.set("Đọc phụ đề in hình (OCR): " + (hardEnabled ? "Bật" : "Tắt"),
+                hardEnabled ? "Đang chờ/đọc vùng phụ đề bằng MediaProjection có consent. OK để tắt."
+                        : "Dùng khi AniBox chỉ có hardsub Trung/Nhật; OK để xin quyền đọc màn hình.", true, true);
         storageRow.set("Bộ nhớ", "Dung lượng thực tế của gói giọng, mô hình dịch và bộ nhớ đệm · xóa an toàn", true, true);
         about.set("Giấy phép và giới thiệu", "AniSub " + host.versionName() + " (" + host.versionCode() + ") · "
                 + SherpaSynthesizer.ENGINE + " " + SherpaSynthesizer.ENGINE_VERSION + " · ML Kit Translate · GPL-3.0-or-later", true, true);
@@ -433,7 +494,7 @@ public final class SettingsActivity extends Activity {
         if (activeDialog != null && activeDialog.isShowing()) return;
         View focused = getCurrentFocus();
         if (focused != null && focused.isFocusable() && focused.getVisibility() == View.VISIBLE) return;
-        for (Row r : new Row[]{vi.action, vi.preview, en.action, en.preview, managerRow, systemInstallRow, catalogRow, rate, readingRow, trAuto, trModels, voice, vi.delete, en.delete, storageRow, about}) {
+        for (Row r : new Row[]{vi.action, vi.preview, en.action, en.preview, managerRow, systemInstallRow, catalogRow, rate, readingRow, trAuto, trModels, trTest, hardSubRow, voice, vi.delete, en.delete, gpuiRow, storageRow, about}) {
             if (r.view.isFocusable() && r.view.getVisibility() == View.VISIBLE) { r.view.requestFocus(); return; }
         }
     }
@@ -463,7 +524,6 @@ public final class SettingsActivity extends Activity {
             if (host.sessionActive() || host.anyPackBusy()) return;
             // Free the resident model first so the post-install smoke test never holds two copies.
             if (host.engine() != null) host.engine().unload();
-            if (LanguageTags.VI.equals(rows.lang)) host.resumeAutoVoice();
             voices.download(true);
         });
     }
@@ -843,7 +903,7 @@ public final class SettingsActivity extends Activity {
             RuntimeHost.StorageSnapshot snapshot;
             try { snapshot = host.storageSnapshot(); }
             catch (java.io.IOException | RuntimeException ignored) {
-                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed() && dialog.isShowing()) details.setText("Không đo được dung lượng tệp. Hãy thử mở lại khi runtime rảnh."); });
+                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed() && dialog.isShowing()) details.setText(getString(R.string.storage_size_unavailable)); });
                 return;
             }
             StringBuilder report = new StringBuilder("Gói giọng (kể cả bản tốt gần nhất): ")

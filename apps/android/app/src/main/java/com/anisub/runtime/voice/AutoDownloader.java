@@ -1,11 +1,11 @@
 package com.anisub.runtime.voice;
 
 /**
- * Owner 07-10-2026 ("Tự tải ngay sau khi cài"): the default Vietnamese voice (and, on the first run,
- * the Vietnamese translation model) download automatically, without a consent prompt, as soon as
- * AniSub runs. A failed attempt is retried with backoff (30 s, 2 min, 10 min, 30 min, then hourly);
- * success resets it. One target per instance. Pure: the clock/timer and the target are ports, the
- * caller runs everything on one thread (the main looper on the device).
+ * Retry controller for a download that has already been explicitly started by the user. It never
+ * starts by itself; the owner must call {@link #kick()} after consent. A failed attempt is retried
+ * with backoff (30 s, 2 min, 10 min, 30 min, then hourly); success resets it. One target per
+ * instance. Pure: the clock/timer and the target are ports, the caller runs everything on one thread
+ * (the main looper on the device).
  */
 public final class AutoDownloader {
     public static final long[] BACKOFF_MS = {30_000, 120_000, 600_000, 1_800_000, 3_600_000};
@@ -36,7 +36,12 @@ public final class AutoDownloader {
 
     /** Report the end of a download (ours or the user's). */
     public void finished(boolean ok) {
-        if (ok || target.installed()) { attempts = 0; return; }
+        if (ok || target.installed()) {
+            attempts = 0;
+            waiting = false;
+            generation++;
+            return;
+        }
         if (!enabled || waiting) return;
         long delay = BACKOFF_MS[Math.min(attempts, BACKOFF_MS.length - 1)];
         attempts++;

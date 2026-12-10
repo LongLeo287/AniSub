@@ -18,7 +18,7 @@ public final class CueTimeline {
     /** A cue with an unknown end that started longer ago than this is no longer spoken. */
     public static final long UNKNOWN_END_GRACE_MS = 2000;
 
-    public enum AddResult { ADDED, DUPLICATE, FULL }
+    public enum AddResult { ADDED, DUPLICATE, FULL, INVALID }
 
     public static final class Entry {
         public final String id, text, language;
@@ -36,13 +36,23 @@ public final class CueTimeline {
     private long epoch, epochBase;
 
     public AddResult add(String id, String text, String language, long start, long end) {
+        if (!valid(id, text, language, start, end)) return AddResult.INVALID;
         if (byId.containsKey(id)) return AddResult.DUPLICATE;
-        if (byId.size() >= MAX_CUES || units + text.length() > MAX_TEXT_UNITS || start < 0 || start > 1_000_000_000_000L) return AddResult.FULL;
+        if (byId.size() >= MAX_CUES || units + text.length() > MAX_TEXT_UNITS) return AddResult.FULL;
         Entry e = new Entry(id, text, language, start, end, arrivals++);
         byKey.put(key(start, e.order), e);
         byId.put(id, e);
         units += text.length();
         return AddResult.ADDED;
+    }
+
+    private static boolean valid(String id, String text, String language, long start, long end) {
+        return id != null && !id.isEmpty() && id.length() <= 80
+                && text != null && text.length() <= MAX_TEXT_UNITS
+                && language != null && language.length() <= 80
+                && start >= 0 && start <= 1_000_000_000_000L
+                && end >= -1 && end <= 1_000_000_000_000L
+                && (end < 0 || end >= start);
     }
 
     private static long key(long start, long order) {
@@ -69,6 +79,16 @@ public final class CueTimeline {
      * {@code expired}; cues that ended before the epoch position are skipped silently.
      */
     public void collect(long nowMs, long horizonMs, int max, List<Entry> due, List<Entry> expired) {
+        collectInternal(nowMs, horizonMs, max, due, expired);
+    }
+
+    /** Collects current-epoch late cues while preserving the normal end-time expiry boundary. */
+    public void collectLate(long nowMs, long horizonMs, int max, List<Entry> due, List<Entry> expired) {
+        collectInternal(nowMs, horizonMs, max, due, expired);
+    }
+
+    private void collectInternal(long nowMs, long horizonMs, int max, List<Entry> due,
+            List<Entry> expired) {
         long limit = nowMs + horizonMs;
         for (Entry e : byKey.headMap(key(Math.max(0, limit), (1L << 22) - 1), true).values()) {
             if (e.handledEpoch == epoch) continue;
@@ -78,7 +98,7 @@ public final class CueTimeline {
                 if (e.start >= epochBase) expired.add(e);
                 continue;
             }
-            if (due.size() >= max) break; // stays for the next call
+            if (due.size() >= max) continue; // leave live work for the next call, but keep scanning expiry
             e.handledEpoch = epoch;
             due.add(e);
         }
@@ -87,6 +107,7 @@ public final class CueTimeline {
     /** Cues starting in [fromMs, toMs] (plus any still running at fromMs), at most {@code max}. */
     public List<Entry> window(long fromMs, long toMs, int max) {
         List<Entry> out = new ArrayList<>();
+        if (max <= 0 || toMs < fromMs) return out;
         // Cues that started up to a minute earlier may still be running.
         long from = Math.max(0, fromMs - 60_000);
         for (Entry e : byKey.subMap(key(from, 0), true, key(Math.max(from, toMs), (1L << 22) - 1), true).values()) {

@@ -107,12 +107,36 @@ public class ProtocolMinor2Test {
         assertFalse(PayloadRules.clock(0, 1, "ja"));
     }
 
+    @Test public void cueMediaTimestampsShareTheSessionBound() {
+        assertTrue(PayloadRules.cue("at-limit", "x", 1_000_000_000_000L,
+                1_000_000_000_000L, "dialogue"));
+        assertFalse(PayloadRules.cue("start-too-large", "x", 1_000_000_000_001L,
+                -1, "dialogue"));
+        assertFalse(PayloadRules.cue("end-too-large", "x", 0,
+                1_000_000_000_001L, "dialogue"));
+        assertTrue(PayloadRules.cue("unknown-end", "x", 0, -1, "dialogue"));
+    }
+
     static VoiceCatalog bundled() throws Exception {
         return VoiceCatalog.parse(new String(Files.readAllBytes(Paths.get("src/main/assets/voice-catalog.json")), StandardCharsets.UTF_8));
     }
 
     static VoicePackManager.Status st(VoiceCatalog.Pack p, VoicePackManager.State s) {
         return new VoicePackManager.Status(s, p, s == VoicePackManager.State.READY ? p.version : null, 1234, p.totalBytes, null, false);
+    }
+
+    @Test public void minor2VoiceEntryCarriesUpdateAsAnOptionalMarker() throws Exception {
+        VoiceCatalog c = bundled();
+        VoicePackManager.Status update = new VoicePackManager.Status(
+                VoicePackManager.State.READY, c.forLanguage("vi"), "old-version", 1234,
+                c.forLanguage("vi").totalBytes, null, true);
+        Map<String, VoicePackManager.Status> packs = new LinkedHashMap<>();
+        packs.put("vi", update);
+        packs.put("en", null);
+        JSONObject vi = Capabilities.build(true, "local-vietnamese-ready", packs,
+                Capabilities.TranslateInfo.none("NO_ENGINE"), "IDLE", "0.3.0", 3)
+                .getJSONObject("voices").getJSONObject("vi");
+        assertTrue(vi.getBoolean("updateAvailable"));
     }
 
     @Test public void capabilitiesMinor2() throws Exception {

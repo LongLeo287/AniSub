@@ -11,4 +11,9 @@ public final class StorageBudget {
         return used >= 0 && expanded >= 0 && free >= 0 && used <= quota && expanded <= quota - used
                 && expanded <= Long.MAX_VALUE - FREE_RESERVE && free >= expanded + FREE_RESERVE;
     }
+    /** Explicit reclamation still needs peak metadata space and quota, without the download reserve. */
+    public boolean allowsReclamation(long used, long metadataGrowth, long free) {
+        return used >= 0 && metadataGrowth >= 0 && free >= 0 && used <= quota
+                && metadataGrowth <= quota - used && free >= metadataGrowth;
+    }
 }
