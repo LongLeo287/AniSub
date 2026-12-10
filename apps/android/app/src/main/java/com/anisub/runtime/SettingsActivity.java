@@ -524,7 +524,8 @@ public final class SettingsActivity extends Activity {
             if (host.sessionActive() || host.anyPackBusy()) return;
             // Free the resident model first so the post-install smoke test never holds two copies.
             if (host.engine() != null) host.engine().unload();
-            voices.download(true);
+            String error = host.downloadPackError(pack.id);
+            if (error != null) info("Chưa tải được", packError(error, pack));
         });
     }
 
@@ -774,7 +775,7 @@ public final class SettingsActivity extends Activity {
                         case 7:
                             VoicePackManager manager=host.pack(current.packId);VoiceCatalog.Pack pack=manager==null?null:manager.pack();
                             if(pack==null){info("Giọng hệ thống","Dữ liệu giọng do ứng dụng TTS của thiết bị quản lý.");break;}
-                            confirm("Tải "+pack.name+"?",VoicePackManager.formatBytes(pack.totalBytes)+" · GitHub AniSub\n"+pack.license+"\n"+pack.attribution,"Tải",()->{if(!host.downloadPack(pack.id))info("Chưa tải được","Chờ thao tác đang chạy kết thúc.");});break;
+                            confirm("Tải "+pack.name+"?",VoicePackManager.formatBytes(pack.totalBytes)+" · GitHub AniSub\n"+pack.license+"\n"+pack.attribution,"Tải",()->{String downloadError=host.downloadPackError(pack.id);if(downloadError!=null)info("Chưa tải được",packError(downloadError,pack));});break;
                         case 8:
                             if(current.packId==null){info("Giọng hệ thống","AniSub không xóa dữ liệu của ứng dụng TTS khác.");break;}
                             if(!host.registry().canDeletePack(current.packId)){info("Giọng mặc định","Giọng tiếng Việt mặc định (VAIS) luôn được giữ để AniBox 2.9.6 vẫn đọc được; không xóa hay tắt được.");break;}

@@ -304,13 +304,19 @@ public final class RuntimeHost {
         }
         return deletePack(id);
     }
-    public synchronized boolean downloadPack(String id){
+    /** Starts a consented voice download and returns a stable admission error, or null on start. */
+    public synchronized String downloadPackError(String id){
         synchronized(residency){
-            if(residency.owner() != ResidencyGate.Owner.IDLE)return false;
+            if(residency.owner() != ResidencyGate.Owner.IDLE)return "IN_USE";
             VoicePackManager m=packs.get(id);
-            return !storeResetting&&!catalogApplying&&!sessionActive&&!previewActive()&&!anyPackBusy()&&m!=null&&m.download(true);
+            if(storeResetting||catalogApplying||sessionActive||previewActive()||anyPackBusy())return "IN_USE";
+            if(m==null)return "UNSUPPORTED";
+            if(m.download(true))return null;
+            String error=m.status().error;
+            return error==null?VoicePackManager.E_IN_USE:error;
         }
     }
+    public synchronized boolean downloadPack(String id){ return downloadPackError(id)==null; }
 
     public static final class StorageSnapshot {
         public final long voiceBytes, cacheBytes, freeBytes, otherPrivateBytes;

@@ -43,7 +43,7 @@ public class RuntimeHostSourceTest {
         String source = source();
         int session = source.indexOf("boolean beginSession()");
         int preview = source.indexOf("boolean beginPreview(");
-        int voice = source.indexOf("boolean downloadPack(");
+        int voice = source.indexOf("String downloadPackError(");
         int model = source.indexOf("boolean startModelDownload(");
         int catalog = source.indexOf("boolean refreshCatalog()");
         assertTrue("session admission must wait for reset completion",
@@ -64,6 +64,7 @@ public class RuntimeHostSourceTest {
         assertTrue(source.contains("public synchronized boolean beginSession()"));
         assertTrue(source.contains("public synchronized boolean beginPreview("));
         assertTrue(source.contains("public synchronized String deletePack("));
+        assertTrue(source.contains("public synchronized String downloadPackError("));
         assertTrue(source.contains("public synchronized boolean downloadPack("));
         assertTrue(source.contains("public synchronized String clearSafeCache()"));
         assertTrue(source.contains("public synchronized boolean refreshCatalog()"));
@@ -72,7 +73,7 @@ public class RuntimeHostSourceTest {
 
     @Test public void packDownloadCannotEnterWhileMaintenanceOwnsResidency() throws Exception {
         String source = source();
-        int start = source.indexOf("boolean downloadPack(");
+        int start = source.indexOf("String downloadPackError(");
         int end = source.indexOf("public static final class StorageSnapshot", start);
         String method = source.substring(start, end);
         int gate = method.indexOf("synchronized(residency)");
@@ -80,6 +81,17 @@ public class RuntimeHostSourceTest {
         int download = method.indexOf("m.download(true)");
         assertTrue("pack download must serialize admission with maintenance", gate >= 0 && owner >= 0);
         assertTrue("download must be admitted only after the residency check", owner < download);
+    }
+
+    @Test public void packDownloadExposesTheAdmissionErrorForSettings() throws Exception {
+        String source = source();
+        int start = source.indexOf("String downloadPackError(");
+        int end = source.indexOf("public synchronized boolean downloadPack(", start);
+        assertTrue("the detailed admission path must exist", start >= 0 && end > start);
+        String method = source.substring(start, end);
+        assertTrue("preflight failure must preserve the manager error", method.contains("m.status().error"));
+        assertTrue("the legacy boolean API must delegate to the detailed path",
+                source.substring(end).contains("downloadPackError(id)"));
     }
 
     @Test public void queuedCatalogApplyRechecksResetUnderHostMonitor() throws Exception {

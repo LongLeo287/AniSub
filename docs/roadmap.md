@@ -2290,3 +2290,11 @@ and signed-release gates remain NOT VERIFIED. See [Phase 219 evidence]
  behavior, and signed-release gates remain NOT VERIFIED. See [Phase 220
  evidence](evidence/phase220-sample-rate-compatibility.md) and [Phase 220 task]
 (tasks/ANISUB-PHASE220-2026-12-10.md).
+2026-12-10 Phase 221: exposed detailed voice-pack download admission errors.
+Settings now preserves and renders `INCOMPATIBLE` from runtime preflight while
+keeping `IN_USE` and `UNSUPPORTED` distinct; the legacy boolean API remains
+compatible. TDD RED/GREEN, full Android JVM tests (508), `lintDebug`, and
+independent review pass. Model policy, voice quality, real AniBox timing,
+physical-device behavior, and signed-release gates remain NOT VERIFIED. See
+[Phase 221 evidence](evidence/phase221-voice-download-errors.md) and [Phase
+221 task](tasks/ANISUB-PHASE221-2026-12-10.md).
