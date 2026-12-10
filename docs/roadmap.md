@@ -2121,3 +2121,12 @@ emulator installation pass. Real provider/acoustic, signed-release, and
 physical-device gates remain NOT VERIFIED. See [Phase 199 evidence]
 (evidence/phase199-prepared-start-gate.md) and [Phase 199 task]
 (tasks/ANISUB-PHASE199-2026-12-10.md).
+2026-12-10 Phase 200: hardened the hardsub admission seam against repeated
+long-visible lines and out-of-order ML Kit callbacks. A line remains suppressed
+until a different line or reset is observed; older/equal media-time callbacks
+are rejected as stale. TDD RED/GREEN passed, an independent reviewer found and
+closed the callback-order gap, full Android JVM tests passed, and `lintDebug`
+passed. This is an input-admission correctness gate; OCR character accuracy
+and real-provider acoustic timing remain separate evidence gates. See
+[Phase 200 evidence](evidence/phase200-hardsub-persistent-dedupe.md) and
+[Phase 200 task](tasks/ANISUB-PHASE200-2026-12-10.md).

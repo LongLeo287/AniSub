@@ -167,10 +167,22 @@ public final class SubtitleInputPipeline {
                 && sample.mediaPositionMs - lastSoftAt < HARDSUB_WINDOW_MS) {
             return Outcome.rejected(Decision.DUPLICATE);
         }
+        // OCR has no reliable cue end marker. Keep a recognized burned-in line
+        // suppressed for the whole visible run; the next distinct line (or a
+        // session reset) is the only safe transition. A time-only window would
+        // replay long subtitles or a paused frame after the window expires.
         if (sample.sessionId.equals(activeSession) && sample.generation == activeGeneration
-                && normalized.equals(lastHardText) && sample.mediaPositionMs >= lastHardAt
-                && sample.mediaPositionMs - lastHardAt < HARDSUB_WINDOW_MS) {
+                && normalized.equals(lastHardText)) {
             return Outcome.rejected(Decision.DUPLICATE);
+        }
+        // ML Kit callbacks can complete out of order. Once a frame at this
+        // media position has been admitted, an older/equal callback is stale;
+        // accepting it could narrate a subtitle that is already gone. The
+        // identical-text duplicate check above must win for repeated callbacks
+        // of the same frame.
+        if (sample.sessionId.equals(activeSession) && sample.generation == activeGeneration
+                && lastHardAt >= 0L && sample.mediaPositionMs <= lastHardAt) {
+            return Outcome.rejected(Decision.STALE);
         }
         String key = key(Origin.HARDSUB, sample.sessionId, sample.generation, normalized,
                 sample.mediaPositionMs);

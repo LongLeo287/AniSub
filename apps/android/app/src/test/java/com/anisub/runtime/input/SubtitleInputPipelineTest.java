@@ -67,10 +67,54 @@ public class SubtitleInputPipelineTest {
                 pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
                         "session", 8L, 21_000L, 1920, 1080, 500_000, roi, true, true),
                         "same line", .8f).decision);
-        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+        assertEquals(SubtitleInputPipeline.Decision.DUPLICATE,
                 pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
                         "session", 8L, 23_000L, 1920, 1080, 500_000, roi, true, true),
                         "same line", .8f).decision);
+    }
+
+    @Test public void hardSubKeepsAStaleVisibleLineSuppressedUntilTextChanges() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);
+        SubtitleInputPipeline.FrameSample atStart = new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 20_000L, 1920, 1080, 500_000, roi, true, true);
+        SubtitleInputPipeline.FrameSample muchLater = new SubtitleInputPipeline.FrameSample(
+                "session", 8L, 120_000L, 1920, 1080, 500_000, roi, true, true);
+
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(atStart, "same line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.DUPLICATE,
+                pipeline.hardSub(muchLater, "same line", .8f).decision);
+    }
+
+    @Test public void hardSubAllowsTheSameLineAgainAfterADifferentLineWasObserved() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_000L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 22_000L, 1920, 1080, 500_000, roi, true, true),
+                        "different line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 24_000L, 1920, 1080, 500_000, roi, true, true),
+                        "same line", .8f).decision);
+    }
+
+    @Test public void hardSubRejectsAnOlderOcrCallbackAfterANewerFrameWasAdmitted() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 720, 1920, 1080);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 20_000L, 1920, 1080, 500_000, roi, true, true),
+                        "new line", .8f).decision);
+        assertEquals(SubtitleInputPipeline.Decision.STALE,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "session", 8L, 19_000L, 1920, 1080, 500_000, roi, true, true),
+                        "old line", .8f).decision);
     }
 
     @Test public void directSoftSubWinsOverSameVisibleLineFromHardsubOcr() {
