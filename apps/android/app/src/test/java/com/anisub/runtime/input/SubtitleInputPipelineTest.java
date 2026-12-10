@@ -227,6 +227,34 @@ public class SubtitleInputPipelineTest {
                 pipeline.hardSub(frame, "same line", .95f).decision);
     }
 
+    @Test public void softSubAfterHardsubWinsAcrossTheFiveHundredMillisecondBucketBoundary() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 500, 1280, 720);
+        SubtitleInputPipeline.Outcome hard = pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                "episode", 3L, 10_500L, 1280, 720, 100, roi, true, true),
+                "same line", .95f);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT, hard.decision);
+
+        SubtitleInputPipeline.Outcome soft = pipeline.softSub(
+                "episode", 3L, "soft-1", "same line", 10_499L, 12_000L);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT, soft.decision);
+        assertEquals("ocr-10500", soft.replacedCueId);
+    }
+
+    @Test public void crossBucketReplacementUsesTheSameCaseInsensitiveIdentityAsDedupe() {
+        SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
+        SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 500, 1280, 720);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT,
+                pipeline.hardSub(new SubtitleInputPipeline.FrameSample(
+                        "episode", 3L, 10_500L, 1280, 720, 100, roi, true, true),
+                        "HELLO", .95f).decision);
+
+        SubtitleInputPipeline.Outcome soft = pipeline.softSub(
+                "episode", 3L, "soft-1", "hello", 10_499L, 12_000L);
+        assertEquals(SubtitleInputPipeline.Decision.ACCEPT, soft.decision);
+        assertEquals("ocr-10500", soft.replacedCueId);
+    }
+
     @Test public void softSubAllowsUnknownEndTimeSentinel() {
         SubtitleInputPipeline.Outcome outcome = new SubtitleInputPipeline().softSub(
                 "episode", 1L, "soft-unknown-end", "line", 500L, -1L);

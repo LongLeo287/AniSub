@@ -2263,3 +2263,12 @@ real AniBox timing, physical-device acoustics, and signed-release gates remain
 NOT VERIFIED. See [Phase 217 evidence]
 (evidence/phase217-stable-legacy-voice-default.md) and [Phase 217 task]
 (tasks/ANISUB-PHASE217-2026-12-10.md).
+2026-12-10 Phase 218: closed the OCR-first/direct-softsub duplicate race across
+adjacent 500 ms buckets. A direct cue now replaces a matching live hardsub
+identity only when session, generation, normalized text and bounded visible
+interval overlap all agree; bounded metadata is retired with dedupe state.
+TDD RED/GREEN, full Android JVM tests (502), `lintDebug`, and independent
+review pass. OCR accuracy, provider discovery, real AniBox timing,
+physical-device acoustics, and signed-release gates remain NOT VERIFIED. See
+[Phase 218 evidence](evidence/phase218-cross-bucket-source-dedupe.md) and
+[Phase 218 task](tasks/ANISUB-PHASE218-2026-12-10.md).
