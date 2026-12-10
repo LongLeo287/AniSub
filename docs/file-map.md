@@ -15,8 +15,9 @@ the native smoke path retain independent post-install compatibility checks.
 Current Android hardsub path (2026-12-08): `SettingsActivity` owns explicit
 MediaProjection consent; `AniSubService` owns the foreground capture session,
 current media-clock context and cue injection; `input/MediaProjectionSubtitleProducer`
-owns bounded ImageReader frames; `HardSubtitleOcr` owns local bundled Latin/Chinese
-recognition; `SubtitleInputPipeline` owns normalization, generation and dedupe.
+owns bounded ImageReader frames; `HardSubtitleOcr` owns local bundled
+Latin/Chinese/Japanese/Korean recognition; `SubtitleInputPipeline` owns
+normalization, generation and dedupe.
 Pixels and subtitle text are not logged or persisted. Live A/V replay remains a
 separate evidence gate.
 

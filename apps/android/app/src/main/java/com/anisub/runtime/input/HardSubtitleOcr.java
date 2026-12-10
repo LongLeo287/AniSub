@@ -8,6 +8,8 @@ import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions;
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import com.google.mlkit.vision.common.InputImage;
 
@@ -19,9 +21,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Local OCR adapter for a single bounded subtitle ROI.
  *
  * <p>The caller owns capture and consent. This adapter receives one already
- * cropped bitmap, runs Latin and Chinese recognition locally, emits the best
- * bounded text into {@link SubtitleInputPipeline}, and releases the crop after
- * both tasks complete. It never stores or logs pixels/text.</p>
+ * cropped bitmap, runs bundled Latin, Chinese, Japanese and Korean recognition
+ * locally, emits the best bounded text into {@link SubtitleInputPipeline}, and
+ * releases the crop after all tasks complete. It never stores or logs
+ * pixels/text.</p>
  */
 public final class HardSubtitleOcr implements AutoCloseable {
     public interface Callback {
@@ -51,6 +54,10 @@ public final class HardSubtitleOcr implements AutoCloseable {
     private final TextRecognizer latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
     private final TextRecognizer chinese = TextRecognition.getClient(
             new ChineseTextRecognizerOptions.Builder().build());
+    private final TextRecognizer japanese = TextRecognition.getClient(
+            new JapaneseTextRecognizerOptions.Builder().build());
+    private final TextRecognizer korean = TextRecognition.getClient(
+            new KoreanTextRecognizerOptions.Builder().build());
 
     private static void trace(String message) {
         if (BuildConfig.DEBUG) android.util.Log.i("AniSubOcr", message);
@@ -86,15 +93,20 @@ public final class HardSubtitleOcr implements AutoCloseable {
             InputImage image = InputImage.fromBitmap(ocrCrop, 0);
             Task<Text> latinTask = latin.process(image);
             Task<Text> chineseTask = chinese.process(image);
+            Task<Text> japaneseTask = japanese.process(image);
+            Task<Text> koreanTask = korean.process(image);
             final Bitmap resultCrop = ocrCrop;
             request = new BitmapRequest(resultCrop);
             final BitmapRequest ownedRequest = request;
-            com.google.android.gms.tasks.Tasks.whenAllSuccess(latinTask, chineseTask)
+            com.google.android.gms.tasks.Tasks.whenAllSuccess(
+                    latinTask, chineseTask, japaneseTask, koreanTask)
                 .addOnSuccessListener(values -> {
                     try {
                         Text latinText = (Text) values.get(0);
                         Text chineseText = (Text) values.get(1);
-                        Recognition best = choose(latinText, chineseText);
+                        Text japaneseText = (Text) values.get(2);
+                        Text koreanText = (Text) values.get(3);
+                        Recognition best = choose(latinText, chineseText, japaneseText, koreanText);
                         if (best.text.isEmpty()) {
                             callback.onEmpty();
                             trace("hardsub ocr empty");
@@ -122,11 +134,17 @@ public final class HardSubtitleOcr implements AutoCloseable {
         return request == null ? NOOP_REQUEST : request;
     }
 
-    private static Recognition choose(Text latin, Text chinese) {
-        Recognition a = read(latin), b = read(chinese);
-        if (b.text.length() > a.text.length()) return b;
-        if (a.text.length() > b.text.length()) return a;
-        return b.confidence >= a.confidence ? b : a;
+    private static Recognition choose(Text... candidates) {
+        Recognition best = new Recognition("", 0f);
+        for (Text candidate : candidates) {
+            Recognition current = read(candidate);
+            if (current.text.length() > best.text.length()
+                    || (current.text.length() == best.text.length()
+                    && current.confidence > best.confidence)) {
+                best = current;
+            }
+        }
+        return best;
     }
 
     private static Recognition read(Text text) {
@@ -174,5 +192,7 @@ public final class HardSubtitleOcr implements AutoCloseable {
     @Override public void close() {
         latin.close();
         chinese.close();
+        japanese.close();
+        korean.close();
     }
 }

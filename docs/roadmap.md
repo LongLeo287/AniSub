@@ -2298,3 +2298,12 @@ independent review pass. Model policy, voice quality, real AniBox timing,
 physical-device behavior, and signed-release gates remain NOT VERIFIED. See
 [Phase 221 evidence](evidence/phase221-voice-download-errors.md) and [Phase
 221 task](tasks/ANISUB-PHASE221-2026-12-10.md).
+2026-12-10 Phase 222: broadened the local Android hardsub OCR script set.
+Bundled ML Kit Latin, Chinese, Japanese and Korean recognizers now share the
+same bounded ROI request and cleanup lifecycle, matching the script coverage
+promised by the settings UI. TDD RED/GREEN, full Android JVM tests (510),
+`lintDebug`, and independent review are required for closure. OCR character
+accuracy across real anime frames, real AniBox timing, physical-device
+performance, and signed-release gates remain NOT VERIFIED. See [Phase 222
+evidence](evidence/phase222-local-hardsub-scripts.md) and [Phase 222 task]
+(tasks/ANISUB-PHASE222-2026-12-10.md).
