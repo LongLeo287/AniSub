@@ -2307,3 +2307,19 @@ accuracy across real anime frames, real AniBox timing, physical-device
 performance, and signed-release gates remain NOT VERIFIED. See [Phase 222
 evidence](evidence/phase222-local-hardsub-scripts.md) and [Phase 222 task]
 (tasks/ANISUB-PHASE222-2026-12-10.md).
+2026-12-11 Phase 223: added a privacy-safe verbatim/normalized-match gate to the debug hardsub
+fixture. The first live emulator run correctly exposed a selector defect:
+capture/admission passed but the fixed Chinese text comparison returned
+`verbatimMatch=false` because a Korean recognizer hallucination won the old ensemble.
+This phase is diagnostic and is closed by Phase 224, not a hardsub correctness
+claim by itself. See [Phase 223 evidence]
+(evidence/phase223-hardsub-ocr-exact.md) and [Phase 223 task]
+(tasks/ANISUB-PHASE223-2026-12-11.md).
+2026-12-11 Phase 224: fixed hardsub ensemble selection so candidates must match
+the script expected by their recognizer before script-evidence/confidence/length
+ranking. The fixed Chinese emulator fixture now reports `accepted=true` and
+`normalizedMatch=true` with confidence `0.825`; Android JVM tests (512), `lintDebug`,
+and `git diff --check` pass. Broad real-video OCR accuracy and exact AniBox
+playback timing remain NOT VERIFIED. See [Phase 224 evidence]
+(evidence/phase224-hardsub-selector.md) and [Phase 224 task]
+(tasks/ANISUB-PHASE224-2026-12-11.md).

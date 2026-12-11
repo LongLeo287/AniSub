@@ -200,7 +200,8 @@ public final class DebugHarnessActivity extends Activity {
         canvas.drawColor(Color.BLACK);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(Color.WHITE); paint.setTextSize(48f);
-        canvas.drawText("你好，世界", 80f, 310f, paint);
+        final String expectedText = "你好，世界";
+        canvas.drawText(expectedText, 80f, 310f, paint);
         SubtitleInputPipeline pipeline = new SubtitleInputPipeline();
         SubtitleInputPipeline.Roi roi = new SubtitleInputPipeline.Roi(0, 210, 640, 360);
         SubtitleInputPipeline.FrameSample sample = new SubtitleInputPipeline.FrameSample(
@@ -210,8 +211,11 @@ public final class DebugHarnessActivity extends Activity {
         ocr.recognize(bitmap, sample, new HardSubtitleOcr.Callback() {
             public void onRecognized(String text, float confidence) {
                 SubtitleInputPipeline.Outcome outcome = pipeline.hardSub(sample, text, confidence);
+                boolean verbatimMatch = expectedText.equals(text);
+                boolean normalizedMatch = fixtureMatchesExpected(text, expectedText);
                 log("ocr-fixture accepted=" + (outcome.decision == SubtitleInputPipeline.Decision.ACCEPT)
-                        + " confidence=" + confidence);
+                        + " verbatimMatch=" + verbatimMatch
+                        + " normalizedMatch=" + normalizedMatch + " confidence=" + confidence);
                 ocr.close(); bitmap.recycle();
             }
             public void onEmpty() {
@@ -224,6 +228,25 @@ public final class DebugHarnessActivity extends Activity {
                 ocr.close(); bitmap.recycle();
             }
         });
+    }
+
+    /** Compares fixed debug text without logging or persisting the recognized subtitle. */
+    private static boolean fixtureMatchesExpected(String actual, String expected) {
+        return fixtureComparable(actual).equals(fixtureComparable(expected));
+    }
+
+    /** Keeps letters/digits only so OCR punctuation and spacing do not fail a speech fixture. */
+    private static String fixtureComparable(String value) {
+        if (value == null) return "";
+        StringBuilder comparable = new StringBuilder();
+        for (int i = 0; i < value.length();) {
+            int codePoint = value.codePointAt(i);
+            if (Character.isLetterOrDigit(codePoint)) {
+                comparable.appendCodePoint(Character.toLowerCase(codePoint));
+            }
+            i += Character.charCount(codePoint);
+        }
+        return comparable.toString();
     }
 
     /** Debug-only burned-in subtitle surface for the consented MediaProjection path. */

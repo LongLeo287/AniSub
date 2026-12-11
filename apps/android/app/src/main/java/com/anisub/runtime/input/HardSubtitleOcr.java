@@ -113,7 +113,8 @@ public final class HardSubtitleOcr implements AutoCloseable {
                             return;
                         }
                         callback.onRecognized(best.text, best.confidence);
-                        trace("hardsub ocr recognized");
+                        trace("hardsub ocr recognized source=" + best.recognizer
+                                + " chars=" + best.text.length());
                     } finally {
                         ownedRequest.cancel();
                     }
@@ -134,21 +135,81 @@ public final class HardSubtitleOcr implements AutoCloseable {
         return request == null ? NOOP_REQUEST : request;
     }
 
-    private static Recognition choose(Text... candidates) {
-        Recognition best = new Recognition("", 0f);
-        for (Text candidate : candidates) {
-            Recognition current = read(candidate);
-            if (current.text.length() > best.text.length()
-                    || (current.text.length() == best.text.length()
-                    && current.confidence > best.confidence)) {
+    private static Recognition choose(Text latin, Text chinese, Text japanese, Text korean) {
+        Recognition[] all = {
+                read(latin, "latin"), read(chinese, "chinese"),
+                read(japanese, "japanese"), read(korean, "korean")
+        };
+        return bestCompatible(all);
+    }
+
+    private enum Script { ANY, LATIN, CJK, KANA, HANGUL }
+
+    private static Recognition best(Recognition[] candidates, Script script) {
+        Recognition best = new Recognition("", 0f, "");
+        for (Recognition current : candidates) {
+            int evidence = scriptEvidence(current.text, script);
+            if (script != Script.ANY && evidence == 0) continue;
+            int bestEvidence = scriptEvidence(best.text, script);
+            if (current.confidence > best.confidence
+                    || (current.confidence == best.confidence && evidence > bestEvidence)
+                    || (current.confidence == best.confidence && evidence == bestEvidence
+                    && current.text.length() > best.text.length())) {
                 best = current;
             }
         }
         return best;
     }
 
-    private static Recognition read(Text text) {
-        if (text == null) return new Recognition("", 0f);
+    private static Recognition bestCompatible(Recognition[] candidates) {
+        Recognition best = new Recognition("", 0f, "");
+        for (Recognition candidate : candidates) {
+            int evidence = expectedScriptEvidence(candidate);
+            if (evidence == 0) continue;
+            int bestEvidence = expectedScriptEvidence(best);
+            if (evidence > bestEvidence
+                    || (evidence == bestEvidence && candidate.confidence > best.confidence)
+                    || (evidence == bestEvidence && candidate.confidence == best.confidence
+                    && candidate.text.length() > best.text.length())) {
+                best = candidate;
+            }
+        }
+        return best.text.isEmpty() ? new Recognition("", 0f, "") : best;
+    }
+
+    private static int expectedScriptEvidence(Recognition candidate) {
+        String recognizer = candidate.recognizer;
+        if (recognizer.equals("chinese")) return scriptEvidence(candidate.text, Script.CJK);
+        if (recognizer.equals("japanese")) {
+            return scriptEvidence(candidate.text, Script.KANA) + scriptEvidence(candidate.text, Script.CJK);
+        }
+        if (recognizer.equals("korean")) return scriptEvidence(candidate.text, Script.HANGUL);
+        if (recognizer.equals("latin")) return scriptEvidence(candidate.text, Script.LATIN);
+        return 0;
+    }
+
+    private static int scriptEvidence(String text, Script script) {
+        int count = 0;
+        if (text == null) return count;
+        for (int i = 0; i < text.length();) {
+            int codePoint = text.codePointAt(i);
+            boolean match = script == Script.ANY
+                    || script == Script.HANGUL && codePoint >= 0xac00 && codePoint <= 0xd7af
+                    || script == Script.KANA && ((codePoint >= 0x3040 && codePoint <= 0x309f)
+                    || (codePoint >= 0x30a0 && codePoint <= 0x30ff))
+                    || script == Script.CJK && ((codePoint >= 0x3400 && codePoint <= 0x4dbf)
+                    || (codePoint >= 0x4e00 && codePoint <= 0x9fff)
+                    || (codePoint >= 0xf900 && codePoint <= 0xfaff))
+                    || script == Script.LATIN && ((codePoint >= 0x0041 && codePoint <= 0x024f)
+                    || (codePoint >= 0x1e00 && codePoint <= 0x1eff));
+            if (match) count++;
+            i += Character.charCount(codePoint);
+        }
+        return count;
+    }
+
+    private static Recognition read(Text text, String recognizer) {
+        if (text == null) return new Recognition("", 0f, recognizer);
         List<String> lines = new ArrayList<>();
         float total = 0f; int count = 0;
         for (Text.TextBlock block : text.getTextBlocks()) {
@@ -166,7 +227,7 @@ public final class HardSubtitleOcr implements AutoCloseable {
             if (joined.length() > 0) joined.append('\n');
             joined.append(line);
         }
-        return new Recognition(joined.toString(), count == 0 ? .5f : total / count);
+        return new Recognition(joined.toString(), count == 0 ? .5f : total / count, recognizer);
     }
 
     /** Debug-only bounded presence signal; never emits pixel values or image data. */
@@ -185,8 +246,10 @@ public final class HardSubtitleOcr implements AutoCloseable {
     }
 
     private static final class Recognition {
-        final String text; final float confidence;
-        Recognition(String text, float confidence) { this.text = text; this.confidence = confidence; }
+        final String text; final float confidence; final String recognizer;
+        Recognition(String text, float confidence, String recognizer) {
+            this.text = text; this.confidence = confidence; this.recognizer = recognizer;
+        }
     }
 
     @Override public void close() {
