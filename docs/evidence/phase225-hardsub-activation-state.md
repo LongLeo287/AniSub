@@ -10,7 +10,7 @@ claim that capture is active.
 ## Verification
 
 - Focused source tests passed during the RED/GREEN cycle.
-- Full Android JVM tests and `lintDebug` passed after Phase 226: 521 tests,
+- Full Android JVM tests and `lintDebug` passed after Phase 226: 522 tests,
   0 failures, 0 skipped.
 - Emulator settings inspection showed `Đọc phụ đề in hình (OCR): Tắt` before
   consent and enabled it only after the MediaProjection producer started.

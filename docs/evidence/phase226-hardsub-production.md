@@ -39,7 +39,7 @@ status/character counts, never subtitle text.
   acknowledgement.
 - Late local OCR admission rebases an accepted cue to the current local clock
   instead of dropping it solely because ML Kit was cold-starting.
-- Full Android JVM tests: 521 passed, 0 failures, 0 skipped.
+- Full Android JVM tests: 522 passed, 0 failures, 0 skipped.
 - `lintDebug`: passed.
 - Independent read-only review: no remaining P0/P1 findings; `git diff --check`
   clean.
