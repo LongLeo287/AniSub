@@ -63,7 +63,7 @@ public final class SettingsActivity extends Activity {
     private Row systemInstallRow, storageRow, runtimeRow;
     private Row gpuiRow, hardSubRow;
     private static final int HARDSUB_CAPTURE_REQUEST = 188;
-    private static final String HARDSUB_ENABLED = "hardsub_capture_enabled";
+    private LinearLayout root;
     private AlertDialog activeDialog;
     private int readingIndex, voiceActionIndex, priorityIndex;
     private String selectedVoiceId;
@@ -138,7 +138,7 @@ public final class SettingsActivity extends Activity {
         super.onCreate(state);
         host = RuntimeHost.get(this);
         getWindow().setBackgroundDrawable(new ColorDrawable(BG));
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(56), dp(32), dp(56), dp(24));
         root.setBackgroundColor(BG);
@@ -235,8 +235,8 @@ public final class SettingsActivity extends Activity {
                 .putExtra(AniSubService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(AniSubService.EXTRA_CONSENT_DATA, data);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(start); else startService(start);
-        getPreferences(MODE_PRIVATE).edit().putBoolean(HARDSUB_ENABLED, true).apply();
         render();
+        root.postDelayed(this::render, 500L);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -434,14 +434,13 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseHardSubtitleCapture() {
-        boolean enabled = getPreferences(MODE_PRIVATE).getBoolean(HARDSUB_ENABLED, false);
+        boolean enabled = AniSubService.isHardSubtitleCaptureActive();
         if (enabled) {
             confirm("Tắt OCR phụ đề in hình?",
                     "AniSub sẽ dừng MediaProjection và không đọc chữ đã in trong hình nữa.",
                     "Tắt", () -> {
                         startService(new Intent(this, AniSubService.class)
                                 .setAction(AniSubService.ACTION_STOP_HARDSUB_CAPTURE));
-                        getPreferences(MODE_PRIVATE).edit().putBoolean(HARDSUB_ENABLED, false).apply();
                         render();
                     });
             return;
@@ -479,7 +478,7 @@ public final class SettingsActivity extends Activity {
                 : SystemVoices.INITIALIZING.equals(host.systemVoices().state()) ? "đang kiểm tra…" : "không đọc được");
         runtimeRow.set("Tình trạng runtime", runtime, false, true);
         gpuiRow.set("Mở giao diện GPUI", "Màn hình Rust/GPUI nội bộ; chỉ mở từ AniSub và không thay đổi quyền AniBox.", true, true);
-        boolean hardEnabled = getPreferences(MODE_PRIVATE).getBoolean(HARDSUB_ENABLED, false);
+        boolean hardEnabled = AniSubService.isHardSubtitleCaptureActive();
         hardSubRow.set("Đọc phụ đề in hình (OCR): " + (hardEnabled ? "Bật" : "Tắt"),
                 hardEnabled ? "Đang chờ/đọc vùng phụ đề bằng MediaProjection có consent. OK để tắt."
                         : "Dùng khi AniBox chỉ có hardsub Trung/Nhật; OK để xin quyền đọc màn hình.", true, true);

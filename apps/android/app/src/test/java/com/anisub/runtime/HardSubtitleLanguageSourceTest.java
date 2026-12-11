@@ -33,14 +33,14 @@ public class HardSubtitleLanguageSourceTest {
     @Test public void allBundledRecognizersJoinTheSameBoundedRecognitionAndCloseLifecycle()
             throws Exception {
         String source = ocrSource();
-        int allSuccess = source.indexOf("Tasks.whenAllSuccess(");
-        int callback = source.indexOf("addOnSuccessListener", allSuccess);
-        assertTrue(allSuccess >= 0);
-        assertTrue(callback > allSuccess);
-        assertTrue(source.indexOf("latinTask", allSuccess) < callback);
-        assertTrue(source.indexOf("chineseTask", allSuccess) < callback);
-        assertTrue(source.indexOf("japaneseTask", allSuccess) < callback);
-        assertTrue(source.indexOf("koreanTask", allSuccess) < callback);
+        int allComplete = source.indexOf("Tasks.whenAllComplete(");
+        int callback = source.indexOf("addOnSuccessListener", allComplete);
+        assertTrue(allComplete >= 0);
+        assertTrue(callback > allComplete);
+        assertTrue(source.indexOf("chineseTask", allComplete) < callback);
+        assertTrue(source.indexOf("japaneseTask", allComplete) < callback);
+        assertTrue(source.indexOf("koreanTask", allComplete) < callback);
+        assertTrue(source.contains("task.isSuccessful()"));
         assertTrue(source.contains("japanese.close()"));
         assertTrue(source.contains("korean.close()"));
     }

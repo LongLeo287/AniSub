@@ -2323,3 +2323,19 @@ and `git diff --check` pass. Broad real-video OCR accuracy and exact AniBox
 playback timing remain NOT VERIFIED. See [Phase 224 evidence]
 (evidence/phase224-hardsub-selector.md) and [Phase 224 task]
 (tasks/ANISUB-PHASE224-2026-12-11.md).
+2026-12-11 Phase 225: made the Settings hardsub state truthful by binding it
+to the live MediaProjection producer instead of a stale persisted preference.
+Focused RED/GREEN, full Android JVM tests (521), `lintDebug`, and emulator
+state inspection pass. See [Phase 225 evidence]
+(evidence/phase225-hardsub-activation-state.md) and [Phase 225 task]
+(tasks/ANISUB-PHASE225-2026-12-11.md).
+2026-12-11 Phase 226: activated a bounded standalone hardsub session when AniBox
+has not sent a softsub `OPEN`, kept the local clock from waiting on an absent
+`SYNC_HOLD`, and admitted late local OCR results without weakening strict
+external AniBox timing. On the x86 emulator with the real AniBox player and a
+burned-in Vietnamese line, the production chain reached OCR ACCEPT, speech
+submit, speech started, and speech finished. Full Android JVM tests (521),
+`lintDebug`, and emulator production evidence pass. Physical audio, provider
+coverage, signed release, and universal exact timing remain NOT VERIFIED. See
+[Phase 226 evidence](evidence/phase226-hardsub-production.md) and [Phase 226
+task](tasks/ANISUB-PHASE226-2026-12-11.md).

@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 
 import com.anisub.runtime.BuildConfig;
 import com.google.android.gms.tasks.Task;
+import com.google.mlkit.common.MlKitException;
 import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
@@ -43,6 +44,8 @@ public final class HardSubtitleOcr implements AutoCloseable {
         private final AtomicBoolean released = new AtomicBoolean();
 
         BitmapRequest(Bitmap bitmap) { this.bitmap = bitmap; }
+
+        boolean cancelled() { return released.get(); }
 
         @Override public void cancel() {
             if (released.compareAndSet(false, true) && bitmap != null && !bitmap.isRecycled()) {
@@ -91,39 +94,32 @@ public final class HardSubtitleOcr implements AutoCloseable {
             ocrCrop.setHasAlpha(false);
             trace("hardsub roi signal=" + (hasBrightSignal(ocrCrop) ? "1" : "0"));
             InputImage image = InputImage.fromBitmap(ocrCrop, 0);
-            Task<Text> latinTask = latin.process(image);
-            Task<Text> chineseTask = chinese.process(image);
-            Task<Text> japaneseTask = japanese.process(image);
-            Task<Text> koreanTask = korean.process(image);
             final Bitmap resultCrop = ocrCrop;
             request = new BitmapRequest(resultCrop);
             final BitmapRequest ownedRequest = request;
-            com.google.android.gms.tasks.Tasks.whenAllSuccess(
-                    latinTask, chineseTask, japaneseTask, koreanTask)
-                .addOnSuccessListener(values -> {
+            Task<Text> latinTask = latin.process(image);
+            latinTask.addOnCompleteListener(result -> {
+                if (ownedRequest.cancelled()) return;
+                trace("hardsub ocr latin status=" + (result.isSuccessful()
+                        ? "ok" : failureCode(result.getException())));
+                Recognition latinText = result.isSuccessful() ? read(result.getResult(), "latin")
+                        : new Recognition("", 0f, "latin");
+                // Latin is the only bundled recognizer that is consistently
+                // available on TV/AOSP images. Only fan out to CJK after it
+                // has completed, otherwise four model loads can fail each
+                // other and make an otherwise valid Latin line disappear.
+                if (!latinText.text.isEmpty() && expectedScriptEvidence(latinText) > 0) {
                     try {
-                        Text latinText = (Text) values.get(0);
-                        Text chineseText = (Text) values.get(1);
-                        Text japaneseText = (Text) values.get(2);
-                        Text koreanText = (Text) values.get(3);
-                        Recognition best = choose(latinText, chineseText, japaneseText, koreanText);
-                        if (best.text.isEmpty()) {
-                            callback.onEmpty();
-                            trace("hardsub ocr empty");
-                            return;
-                        }
-                        callback.onRecognized(best.text, best.confidence);
-                        trace("hardsub ocr recognized source=" + best.recognizer
-                                + " chars=" + best.text.length());
-                    } finally {
-                        ownedRequest.cancel();
-                    }
-                })
-                .addOnFailureListener(error -> {
-                    ownedRequest.cancel();
-                    trace("hardsub ocr failed");
-                    callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
-                });
+                        callback.onRecognized(latinText.text, latinText.confidence);
+                        trace("hardsub ocr models=1");
+                        trace("hardsub ocr recognized source=latin chars=" + latinText.text.length());
+                    } finally { ownedRequest.cancel(); }
+                    return;
+                }
+                if (!latinText.text.isEmpty()) trace("hardsub ocr latin incompatible");
+                if (ownedRequest.cancelled()) return;
+                recognizeCjk(image, callback, ownedRequest);
+            });
         } catch (RuntimeException failed) {
             if (request != null) request.cancel();
             else {
@@ -133,6 +129,74 @@ public final class HardSubtitleOcr implements AutoCloseable {
             throw failed;
         }
         return request == null ? NOOP_REQUEST : request;
+    }
+
+    private void recognizeCjk(InputImage image, Callback callback, BitmapRequest ownedRequest) {
+        try {
+            Task<Text> chineseTask = chinese.process(image);
+            Task<Text> japaneseTask = japanese.process(image);
+            Task<Text> koreanTask = korean.process(image);
+            com.google.android.gms.tasks.Tasks.whenAllComplete(chineseTask, japaneseTask, koreanTask)
+                    .addOnSuccessListener(completed -> {
+                        try {
+                            if (ownedRequest.cancelled()) return;
+                            boolean anyRecognizerReady = false;
+                            int readyCount = 0;
+                            for (Task<?> task : completed) {
+                                if (task.isSuccessful()) { anyRecognizerReady = true; readyCount++; }
+                            }
+                            trace("hardsub ocr cjk status=" + taskStatus(completed.get(0))
+                                    + taskStatus(completed.get(1)) + taskStatus(completed.get(2)));
+                            trace("hardsub ocr models=" + (readyCount == 0 ? 0 : readyCount + 1));
+                            if (!anyRecognizerReady) {
+                                callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
+                                trace("hardsub ocr failed");
+                                return;
+                            }
+                            Recognition best = bestCompatible(new Recognition[]{
+                                    result(completed.get(0), "chinese"),
+                                    result(completed.get(1), "japanese"),
+                                    result(completed.get(2), "korean")});
+                            if (best.text.isEmpty()) {
+                                callback.onEmpty();
+                                trace("hardsub ocr empty");
+                                return;
+                            }
+                            callback.onRecognized(best.text, best.confidence);
+                            trace("hardsub ocr recognized source=" + best.recognizer
+                                    + " chars=" + best.text.length());
+                        } finally { ownedRequest.cancel(); }
+                    })
+                    .addOnFailureListener(error -> {
+                        if (ownedRequest.cancelled()) return;
+                        ownedRequest.cancel();
+                        trace("hardsub ocr failed");
+                        callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
+                    });
+        } catch (RuntimeException failed) {
+            ownedRequest.cancel();
+            trace("hardsub ocr failed");
+            callback.onRejected(SubtitleInputPipeline.Decision.REJECTED);
+        }
+    }
+
+    private static Recognition result(Task<?> task, String recognizer) {
+        if (task == null || !task.isSuccessful() || !(task.getResult() instanceof Text)) {
+            return new Recognition("", 0f, recognizer);
+        }
+        return read((Text) task.getResult(), recognizer);
+    }
+
+    /** Emits a stable diagnostic without exposing exception messages or OCR content. */
+    private static String failureCode(Exception error) {
+        if (error instanceof MlKitException) {
+            return "mlkit-" + ((MlKitException) error).getErrorCode();
+        }
+        return error == null ? "unknown" : "exception";
+    }
+
+    private static String taskStatus(Task<?> task) {
+        return task != null && task.isSuccessful() ? "1" : "0";
     }
 
     private static Recognition choose(Text latin, Text chinese, Text japanese, Text korean) {

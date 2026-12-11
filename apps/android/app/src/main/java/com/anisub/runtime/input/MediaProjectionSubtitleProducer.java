@@ -21,7 +21,16 @@ import java.nio.ByteBuffer;
  * write recognized text anywhere.</p>
  */
 public final class MediaProjectionSubtitleProducer implements AutoCloseable {
-    static final long OCR_TIMEOUT_MS = 3_000L;
+    /**
+     * ML Kit's first bundled recognizer load can exceed three seconds on low-power TV/AOSP
+     * images. Keep the deadline finite, but leave enough time for the Latin-to-CJK fallback
+     * before releasing the bitmap that native VisionKit still owns.
+     */
+    static final long OCR_TIMEOUT_MS = 8_000L;
+
+    private static void trace(String message) {
+        if (com.anisub.runtime.BuildConfig.DEBUG) android.util.Log.i("AniSubOcr", message);
+    }
     public interface ContextProvider {
         FrameContext current();
     }
@@ -170,6 +179,9 @@ public final class MediaProjectionSubtitleProducer implements AutoCloseable {
                         try {
                             SubtitleInputPipeline.Outcome outcome = coordinator.finishOcrAndAccept(
                                     requestToken, () -> pipeline.hardSub(sample, text, confidence));
+                        if (outcome != null) {
+                            trace("hardsub outcome=" + outcome.decision.name());
+                        }
                         // The coordinator gate is the cancellation linearization
                         // point. Do not hold its monitor while calling external
                         // code: listeners may synchronously stop capture.

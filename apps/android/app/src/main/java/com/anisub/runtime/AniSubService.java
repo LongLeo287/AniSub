@@ -16,6 +16,7 @@ import com.anisub.runtime.ai.NarrationPipeline;
 import com.anisub.runtime.ai.TextSplitter;
 import com.anisub.runtime.input.MediaProjectionSubtitleProducer;
 import com.anisub.runtime.input.ProjectionCaptureConfig;
+import com.anisub.runtime.input.HardSubtitleSession;
 import com.anisub.runtime.input.SubtitleInputPipeline;
 import com.anisub.runtime.translate.CueTimeline;
 import com.anisub.runtime.translate.LanguageTags;
@@ -46,6 +47,8 @@ public final class AniSubService extends Service {
     private static final String HARDSUB_CHANNEL = "anisub_hardsub";
     private static final int LIMIT = 16384, QUEUE = 8, PENDING_LIMIT = QUEUE + 1;
     private static final long SYSTEM_WATCHDOG_MS = 30000, AI_WATCHDOG_CAP_MS = 120000;
+    /** Local OCR may finish after the nominal 1.5 s cue window, but never revive an old frame indefinitely. */
+    private static final long HARDSUB_LATE_GRACE_MS = 3_000L;
     static final long PREROLL_TIMEOUT_MS = 10000;
     static final long SYNC_HOLD_GUARD_MS = 1500;
     static final long SNAPSHOT_IDENTITY_TOLERANCE_MS = 1000;
@@ -116,6 +119,12 @@ public final class AniSubService extends Service {
     /** One bounded ingress for direct softsub and consented hardsub OCR. */
     private final SubtitleInputPipeline inputPipeline = new SubtitleInputPipeline();
     private MediaProjectionSubtitleProducer hardCapture;
+    private HardSubtitleSession localHardSession;
+    private long localHardSequence;
+    private static volatile boolean hardCaptureActive;
+
+    /** True only while this process owns a live MediaProjection OCR producer. */
+    public static boolean isHardSubtitleCaptureActive() { return hardCaptureActive; }
     /** Timeline cue for which the client has already been asked to pause while PCM catches up. */
     private String syncHoldUtterance;
     private String syncHoldCueId;
@@ -237,6 +246,7 @@ public final class AniSubService extends Service {
         if (!com.anisub.runtime.input.ProjectionCapturePolicy.validDisplay(width, height)) {
             projection.stop(); stopHardSubtitleForeground(); return;
         }
+        if (session == null) startLocalHardSubtitleSession();
         publishCaptureContext();
         final MediaProjectionSubtitleProducer capture = new MediaProjectionSubtitleProducer(inputPipeline);
         hardCapture = capture;
@@ -251,11 +261,15 @@ public final class AniSubService extends Service {
                         handler.post(() -> finishHardSubtitleCapture(capture));
                     }
                 });
+        if (started) hardCaptureActive = true;
         if (!started) {
             boolean currentCapture = hardCapture == capture;
             if (currentCapture) hardCapture = null;
             capture.close();
-            if (currentCapture) stopHardSubtitleForeground();
+            if (currentCapture) {
+                endLocalHardSubtitleSession();
+                stopHardSubtitleForeground();
+            }
         }
     }
 
@@ -265,12 +279,23 @@ public final class AniSubService extends Service {
                 || session == null || !playing
                 || !session.equals(outcome.cue.sessionId) || revision != outcome.cue.generation) return;
         long now = mediaNow();
-        if (outcome.cue.endMs <= now) return;
-        CueIntake.Route route = intake.route(outcome.cue.cueId, outcome.cue.startMs, now, false);
+        long start = outcome.cue.startMs;
+        long end = outcome.cue.endMs;
+        if (end <= now) {
+            // The first local ML Kit inference may be slower than the subtitle's original
+            // visible window. Preserve the line instead of dropping it, but rebase only this
+            // standalone session to the current media position and retain the bounded window.
+            if (localHardSession == null || now - end > HARDSUB_LATE_GRACE_MS) return;
+            start = now;
+            end = Math.min(SubtitleInputPipeline.MAX_MEDIA_MS,
+                    now + SubtitleInputPipeline.HARDSUB_WINDOW_MS);
+            trace("hardsub late admission");
+        }
+        CueIntake.Route route = intake.route(outcome.cue.cueId, start, now, false);
         if (route != CueIntake.Route.QUEUE || queue.size() >= QUEUE) return;
         Job job = new Job();
         job.id = outcome.cue.cueId; job.callbackId = job.id; job.text = outcome.cue.text;
-        job.clean = TextCleaner.clean(job.text); job.start = outcome.cue.startMs; job.end = outcome.cue.endMs;
+        job.clean = TextCleaner.clean(job.text); job.start = start; job.end = end;
         job.session = session; job.revision = revision; job.utterance = "speech-" + (++counter);
         intake.queued(job.id);
         PendingCueOrder.insert(queue, job, candidate -> candidate.start);
@@ -279,9 +304,56 @@ public final class AniSubService extends Service {
         drain();
     }
 
+    /** Starts hardsub as its own bounded epoch until AniBox supplies a real OPEN session. */
+    private void startLocalHardSubtitleSession() {
+        localHardSession = HardSubtitleSession.start(SystemClock.elapsedRealtime(), ++localHardSequence);
+        session = localHardSession.sessionId();
+        revision = 0L;
+        position = 0L;
+        speed = 1.0;
+        anchor = localHardSession.context().anchorElapsedMs;
+        playing = true;
+        inputPipeline.reset(session, revision);
+        intake.restart(position);
+        openTranslate = false;
+        openDownload = null;
+        translating = false;
+        scheduler.clear();
+
+        String selected = host.defaultVoice(LanguageTags.VI);
+        if (selected != null && host.engine() != null && host.beginSession()) {
+            mode = OpenRules.MODE_AI;
+            voiceLang = LanguageTags.VI;
+            explicitSystem = false;
+            host.engine().configure(voiceLang, selected, host.settings().snapshot(selected));
+            trace("hardsub local session ai");
+        } else {
+            mode = OpenRules.MODE_SYSTEM;
+            voiceLang = LanguageTags.VI;
+            explicitSystem = false;
+            ((SystemTestSpeechEngine) engine).legacy();
+            trace("hardsub local session system");
+        }
+    }
+
+    private void endLocalHardSubtitleSession() {
+        if (localHardSession == null) return;
+        // Retire the local queue and stop both AI and system TTS before releasing the epoch.
+        // This prevents a system-voice phrase from surviving a user stop into the next capture.
+        cancel();
+        localHardSession = null;
+        session = null;
+        playing = false;
+        inputPipeline.reset(null, -1L);
+        endAiSession();
+        publishCaptureContext();
+    }
+
     private void finishHardSubtitleCapture(MediaProjectionSubtitleProducer capture) {
         if (capture != hardCapture) return;
         hardCapture = null;
+        hardCaptureActive = false;
+        endLocalHardSubtitleSession();
         stopHardSubtitleForeground();
     }
 
@@ -311,7 +383,9 @@ public final class AniSubService extends Service {
     private void stopHardSubtitleCapture(String reason) {
         MediaProjectionSubtitleProducer capture = hardCapture;
         hardCapture = null;
+        hardCaptureActive = false;
         if (capture != null) capture.close();
+        endLocalHardSubtitleSession();
         stopHardSubtitleForeground();
     }
 
@@ -426,6 +500,9 @@ public final class AniSubService extends Service {
                     error("STALE", null);
                     return;
                 }
+                // A real AniBox session supersedes the temporary hardsub epoch.
+                // Keep the capture alive, but never let its teardown clear this session.
+                localHardSession = null;
             } else if (!gate.accept(type, id, rev, seq)) { error("STALE", null); return; }
             // The system-voice test stays Vietnamese-only; AI mode accepts any source language (minor 2).
             if ("CUES".equals(type) && Objects.equals(session, id) && !OpenRules.MODE_AI.equals(mode)
@@ -1422,6 +1499,9 @@ public final class AniSubService extends Service {
     }
     private boolean requestSyncHold(Job job) {
         if (job == null) return false;
+        // A standalone hardsub session owns the wall clock locally. There is no AniBox peer
+        // available to acknowledge SYNC_HOLD, so waiting here would permanently suppress speech.
+        if (localHardSession != null) return false;
         if (Objects.equals(syncHoldCueId, job.id)
                 && Objects.equals(syncHoldSession, job.session) && syncHoldRevision == job.revision) return true;
         if (shouldSuppressTimedOutSyncHold(syncHoldTimeoutKeys, job.session, job.revision, job.id)) return false;
