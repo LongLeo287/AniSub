@@ -2364,10 +2364,13 @@ retire all queued/paused OCR work, even when OCR text differs by script or
 language from the provider subtitle. Active OCR speech is preserved and a
 pending held OCR cue releases its preroll gate once. Test-first RED/GREEN and
 the independent review found the source transition correct. Full JVM tests (537)
-and lint passed, and one debug APK was installed for a fresh AniBox-first run.
-The run passed direct transport and local model readiness, but the installed
-AniBox consumer did not consume `SYNC_HOLD`, so strict softsub end-to-end voice
-is FAIL for this installed pair; AniSub did not speak late as a workaround.
+and lint passed. The AniBox-first evidence passed direct transport and local
+model readiness, but the installed AniBox consumer did not consume `SYNC_HOLD`,
+so strict softsub end-to-end voice is FAIL for that installed pair; AniSub did
+not speak late as a workaround. The final rebuilt APK was installed and
+PlayerActivity stayed foreground, but no new AniSub session was established
+after that reinstall, so a fresh voice run against the exact final APK is NOT
+VERIFIED.
 Human acoustic output, physical-device latency, signed release, and a consumer
 build that handles every SYNC_HOLD remain NOT VERIFIED. See [Phase 229 evidence]
 (evidence/phase229-softsub-authority.md) and [Phase 229 task]

@@ -28,14 +28,17 @@ then remain the authoritative source.
 - `git diff --check`: PASS.
 - `:app:assembleDebug --no-daemon`: PASS; one x86 debug APK was installed on
   `emulator-5554` with `adb install -r`.
-- AniBox-first emulator run: AniBox `PlayerActivity` stayed foreground in
-  landscape; the real transport emitted `HELLO → OPEN → CUES` and the new
+- AniBox-first emulator evidence: AniBox `PlayerActivity` stayed foreground
+  in landscape; the real transport emitted `HELLO → OPEN → CUES` and the
   AniSub process reached `voice_ready` for local `VAIS-1000`.
 - The same run did **not** produce a post-fix `speech started`/`speech
   finished` pair. AniSub sent `SYNC_HOLD`, but the installed AniBox consumer
   produced no matching hold acknowledgement/log and playback continued. This
   is a consumer-binary limitation, not evidence that AniSub may speak late;
   the strict timing gate therefore remains FAIL for this installed pair.
+- The final rebuilt APK was installed successfully and AniBox remained in
+  `PlayerActivity`, but that reinstall did not establish a new AniSub session;
+  a fresh voice run against that exact final APK is therefore NOT VERIFIED.
 
 ## Gates still open
 
