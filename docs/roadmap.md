@@ -2339,3 +2339,14 @@ submit, speech started, and speech finished. Full Android JVM tests (522),
 coverage, signed release, and universal exact timing remain NOT VERIFIED. See
 [Phase 226 evidence](evidence/phase226-hardsub-production.md) and [Phase 226
 task](tasks/ANISUB-PHASE226-2026-12-11.md).
+2026-12-12 Phase 227: added an explicit per-session softsub-first source policy
+for the Android ingress. OCR remains the automatic fallback until an accepted
+direct cue is observed; empty snapshots do not make a false availability claim.
+A matching queued OCR job is replaced by a later direct cue, and late OCR uses
+one bounded freshness rule for both local and AniBox sessions. Test-first RED /
+GREEN, 530 JVM tests and lint passed. AniBox-first emulator integration then
+kept the real AniBox player in landscape while AniSub's consented OCR service
+accepted hardsub lines and completed speech output; duplicate OCR frames were
+rejected. Softsub provider handoff, human acoustic review, signed release,
+physical device, and universal exact timing remain NOT VERIFIED. See [Phase 227
+evidence](evidence/phase227-input-source-selection.md).

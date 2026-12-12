@@ -45,6 +45,35 @@ public class HardSubtitleCaptureSourceTest {
         assertTrue(source.contains("inputPipeline.reset(id, rev)"));
     }
 
+    @Test public void acceptedSoftsubDisablesOcrForTheCurrentEpoch() throws Exception {
+        String source = source();
+        assertTrue(source.contains("SubtitleSourcePolicy"));
+        assertTrue(source.contains("sourcePolicy.observeAcceptedSoftsub()"));
+        int accept = source.indexOf("private void acceptHardSubtitle(");
+        assertTrue(accept >= 0);
+        assertTrue("OCR must yield to an observed direct text cue",
+                source.indexOf("if (!sourcePolicy.allowHardsub()) return;", accept) > accept);
+    }
+
+    @Test public void directCueRetiresQueuedMatchingOcrInsteadOfSilentlyDuplicating() throws Exception {
+        String source = source();
+        assertTrue(source.contains("boolean replacedPendingHardsub = retirePendingHardsub(outcome.replacedCueId)"));
+        assertTrue(source.contains("job.hardsub = true"));
+        int helper = source.indexOf("private boolean retirePendingHardsub");
+        assertTrue(helper >= 0);
+        assertTrue(source.indexOf("if (!job.hardsub || !cueId.equals(job.id)) continue;", helper) > helper);
+    }
+
+    @Test public void lateSoftsubCannotDuplicateAnEvictedHardsubIdentity() throws Exception {
+        String source = source();
+        assertTrue("The service needs a bounded OCR speech identity ledger",
+                source.contains("hardSpeechIdentities"));
+        assertTrue("The direct path must compare against active/terminal OCR identities",
+                source.contains("matchingHardSpeechIdentity"));
+        assertTrue("A matched already-spoken OCR identity must be restored to dedupe history",
+                source.contains("seen.add(matchedHardSpeech)"));
+    }
+
     @Test public void startingCaptureDoesNotResetLiveSoftsubDedupeState() throws Exception {
         String source = source();
         int start = source.indexOf("private void startHardSubtitleCapture");
@@ -95,6 +124,9 @@ public class HardSubtitleCaptureSourceTest {
         assertTrue(admission >= 0);
         assertTrue("Late OCR must be dropped after a bounded freshness grace",
                 source.indexOf("now - end > HARDSUB_LATE_GRACE_MS", admission) > admission);
+        assertFalse("The freshness rule must not silently differ by session kind",
+                source.substring(admission, source.indexOf("CueIntake.Route", admission))
+                        .contains("localHardSession == null"));
     }
 
     @Test public void failedStartCannotStopForegroundForAReplacementCapture() throws Exception {

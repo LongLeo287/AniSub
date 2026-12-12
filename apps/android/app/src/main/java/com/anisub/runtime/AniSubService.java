@@ -18,6 +18,7 @@ import com.anisub.runtime.input.MediaProjectionSubtitleProducer;
 import com.anisub.runtime.input.ProjectionCaptureConfig;
 import com.anisub.runtime.input.HardSubtitleSession;
 import com.anisub.runtime.input.SubtitleInputPipeline;
+import com.anisub.runtime.input.SubtitleSourcePolicy;
 import com.anisub.runtime.translate.CueTimeline;
 import com.anisub.runtime.translate.LanguageTags;
 import com.anisub.runtime.translate.MlKitTranslation;
@@ -47,7 +48,7 @@ public final class AniSubService extends Service {
     private static final String HARDSUB_CHANNEL = "anisub_hardsub";
     private static final int LIMIT = 16384, QUEUE = 8, PENDING_LIMIT = QUEUE + 1;
     private static final long SYSTEM_WATCHDOG_MS = 30000, AI_WATCHDOG_CAP_MS = 120000;
-    /** Local OCR may finish after the nominal 1.5 s cue window, but never revive an old frame indefinitely. */
+    /** OCR may finish after the nominal 1.5 s cue window, but never revive an old frame indefinitely. */
     private static final long HARDSUB_LATE_GRACE_MS = 3_000L;
     static final long PREROLL_TIMEOUT_MS = 10000;
     static final long SYNC_HOLD_GUARD_MS = 1500;
@@ -118,6 +119,15 @@ public final class AniSubService extends Service {
     private volatile MediaProjectionSubtitleProducer.FrameContext captureContext;
     /** One bounded ingress for direct softsub and consented hardsub OCR. */
     private final SubtitleInputPipeline inputPipeline = new SubtitleInputPipeline();
+    /** Direct text wins once observed; OCR remains the fallback before that point. */
+    private final SubtitleSourcePolicy sourcePolicy = new SubtitleSourcePolicy();
+    /** Bounded OCR speech identities retained beyond the rolling transport-id history. */
+    private final LinkedHashMap<String, Job> hardSpeechIdentities =
+            new LinkedHashMap<String, Job>(64, .75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Job> eldest) {
+                    return size() > 64;
+                }
+            };
     private MediaProjectionSubtitleProducer hardCapture;
     private HardSubtitleSession localHardSession;
     private long localHardSequence;
@@ -145,7 +155,7 @@ public final class AniSubService extends Service {
     private final Runnable activeExpiry = this::expireActive;
     private static final class Job {
         String id, callbackId, text, clean, spoken, session, utterance; long revision, start, end;
-        float rate; boolean started, timeline;
+        float rate; boolean started, timeline, hardsub;
     }
     private final AiSpeechEngine.Listener aiListener = new AiSpeechEngine.Listener() {
         public void started(String id) {
@@ -278,14 +288,16 @@ public final class AniSubService extends Service {
         if (capture == null || capture != hardCapture || outcome == null || outcome.cue == null
                 || session == null || !playing
                 || !session.equals(outcome.cue.sessionId) || revision != outcome.cue.generation) return;
+        if (!sourcePolicy.allowHardsub()) return;
         long now = mediaNow();
         long start = outcome.cue.startMs;
         long end = outcome.cue.endMs;
         if (end <= now) {
-            // The first local ML Kit inference may be slower than the subtitle's original
-            // visible window. Preserve the line instead of dropping it, but rebase only this
-            // standalone session to the current media position and retain the bounded window.
-            if (localHardSession == null || now - end > HARDSUB_LATE_GRACE_MS) return;
+            // ML Kit may finish after the subtitle's original visible window. Preserve a fresh
+            // OCR line instead of dropping it, but rebase to the current media position and
+            // retain the bounded window. The same rule applies with or without AniBox OPEN:
+            // the capture clock is the only trustworthy observation for hardsub input.
+            if (now - end > HARDSUB_LATE_GRACE_MS) return;
             start = now;
             end = Math.min(SubtitleInputPipeline.MAX_MEDIA_MS,
                     now + SubtitleInputPipeline.HARDSUB_WINDOW_MS);
@@ -296,7 +308,9 @@ public final class AniSubService extends Service {
         Job job = new Job();
         job.id = outcome.cue.cueId; job.callbackId = job.id; job.text = outcome.cue.text;
         job.clean = TextCleaner.clean(job.text); job.start = start; job.end = end;
-        job.session = session; job.revision = revision; job.utterance = "speech-" + (++counter);
+        job.session = session; job.revision = revision; job.hardsub = true;
+        job.utterance = "speech-" + (++counter);
+        hardSpeechIdentities.put(job.id, job);
         intake.queued(job.id);
         PendingCueOrder.insert(queue, job, candidate -> candidate.start);
         trace("hardsub accepted");
@@ -309,6 +323,7 @@ public final class AniSubService extends Service {
         localHardSession = HardSubtitleSession.start(SystemClock.elapsedRealtime(), ++localHardSequence);
         session = localHardSession.sessionId();
         revision = 0L;
+        sourcePolicy.start(session, revision);
         position = 0L;
         speed = 1.0;
         anchor = localHardSession.context().anchorElapsedMs;
@@ -551,7 +566,14 @@ public final class AniSubService extends Service {
             }
             long previousRevision = revision;
             session = id; revision = rev; position = pos; speed = rate; anchor = SystemClock.elapsedRealtime();
-            if (newSession || previousRevision != rev) inputPipeline.reset(id, rev);
+            if (newSession || previousRevision != rev) {
+                inputPipeline.reset(id, rev);
+                if (newSession) {
+                    sourcePolicy.start(id, rev);
+                    hardSpeechIdentities.clear();
+                }
+                else sourcePolicy.advance(id, rev);
+            }
             rebasePending();
             if ("CUES".equals(type)) {
                 List<Job> admitted = new ArrayList<>();
@@ -564,7 +586,14 @@ public final class AniSubService extends Service {
                         job.text = outcome.cue.text;
                         job.clean = TextCleaner.clean(job.text);
                         if (outcome.replacedCueId != null) {
-                            if (seen.contains(outcome.replacedCueId)) {
+                            // A direct cue that arrives after OCR is authoritative. If the OCR
+                            // job is still pending, retire it and keep the direct transport id;
+                            // otherwise alias to the live identity so an already audible OCR
+                            // line is not spoken twice.
+                            boolean replacedPendingHardsub = retirePendingHardsub(outcome.replacedCueId);
+                            if (replacedPendingHardsub) {
+                                // Keep job.id: it is the direct cue's own transport identity.
+                            } else if (seen.contains(outcome.replacedCueId)) {
                                 job.callbackId = job.id;
                                 job.id = outcome.replacedCueId;
                             } else if (isLiveCueIdentity(outcome.replacedCueId)) {
@@ -572,17 +601,43 @@ public final class AniSubService extends Service {
                                 // its hardsub job is still live. Drop the softsub rather than
                                 // admitting a second speech job under its transport id.
                                 continue;
+                            } else {
+                                String matchedHardSpeech = matchingHardSpeechIdentity(job);
+                                if (matchedHardSpeech != null) {
+                                    seen.add(matchedHardSpeech);
+                                    job.callbackId = job.id;
+                                    job.id = matchedHardSpeech;
+                                }
+                            }
+                        } else {
+                            String matchedHardSpeech = matchingHardSpeechIdentity(job);
+                            if (matchedHardSpeech != null) {
+                                boolean replacedPendingHardsub = retirePendingHardsub(matchedHardSpeech);
+                                if (!replacedPendingHardsub) {
+                                    // Restore the bounded dedupe identity even when RecentCueIds
+                                    // has evicted it; this direct cue has already been spoken by
+                                    // the active/terminal OCR job and must not speak twice.
+                                    seen.add(matchedHardSpeech);
+                                    job.callbackId = job.id;
+                                    job.id = matchedHardSpeech;
+                                }
                             }
                         }
                     }
                     // Keep duplicate snapshots for reconciliation; CueIntake
                     // still owns transport-id dedupe and visible-snapshot state.
+                    if (outcome.decision == SubtitleInputPipeline.Decision.ACCEPT) {
+                        sourcePolicy.observeAcceptedSoftsub();
+                    }
                     admitted.add(job);
                 }
                 incoming = admitted;
                 // An empty active snapshot clears pending captions (not timeline cues, not a phrase already started).
                 if (!timelineBatch) {
-                    if (incoming.isEmpty()) clearLastSnapshotIdentity();
+                    if (incoming.isEmpty()) {
+                        clearLastSnapshotIdentity();
+                        sourcePolicy.observeEmptySnapshot();
+                    }
                     aliasHeldSnapshotIdentity(incoming);
                     reconcileSnapshot(incoming);
                 }
@@ -1627,6 +1682,56 @@ public final class AniSubService extends Service {
             forgetTranslation(scheduler, target.id);
             prefetchStartedAt.remove(target.utterance);
         }
+    }
+
+    /**
+     * Removes a not-yet-audible OCR job when the matching direct cue arrives.
+     * An active OCR utterance is deliberately retained and aliased by the
+     * caller; replacing audio after it has started would create a duplicate
+     * or a clipped line.
+     */
+    private boolean retirePendingHardsub(String cueId) {
+        if (cueId == null) return false;
+        for (Iterator<Job> it = queue.iterator(); it.hasNext();) {
+            Job job = it.next();
+            if (!job.hardsub || !cueId.equals(job.id)) continue;
+            it.remove();
+            hardSpeechIdentities.remove(job.id);
+            forgetTranslation(scheduler, job.id);
+            prefetchStartedAt.remove(job.utterance);
+            return true;
+        }
+        for (Iterator<Job> it = pausedQueue.iterator(); it.hasNext();) {
+            Job job = it.next();
+            if (!job.hardsub || !cueId.equals(job.id)) continue;
+            it.remove();
+            hardSpeechIdentities.remove(job.id);
+            forgetTranslation(scheduler, job.id);
+            prefetchStartedAt.remove(job.utterance);
+            return true;
+        }
+        return false;
+    }
+
+    /** Matches an already-active or recently-finished OCR line by text and visible media window. */
+    private String matchingHardSpeechIdentity(Job direct) {
+        if (direct == null || direct.clean == null || session == null) return null;
+        for (Map.Entry<String, Job> entry : hardSpeechIdentities.entrySet()) {
+            Job hard = entry.getValue();
+            if (hard == null || !hard.hardsub || !session.equals(hard.session)
+                    || revision != hard.revision || !direct.clean.equals(hard.clean)) continue;
+            long directEnd = direct.end < 0 ? safeHardEnd(direct.start) : direct.end;
+            long hardEnd = hard.end < 0 ? safeHardEnd(hard.start) : hard.end;
+            if (direct.start < hardEnd && hard.start < directEnd) return entry.getKey();
+        }
+        return null;
+    }
+
+    private static long safeHardEnd(long start) {
+        if (start >= SubtitleInputPipeline.MAX_MEDIA_MS - SubtitleInputPipeline.HARDSUB_WINDOW_MS) {
+            return SubtitleInputPipeline.MAX_MEDIA_MS;
+        }
+        return start + SubtitleInputPipeline.HARDSUB_WINDOW_MS;
     }
     private static void forgetTranslation(TranslationScheduler scheduler, String cueId) {
         if (scheduler != null && cueId != null) scheduler.forget(cueId);
