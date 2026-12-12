@@ -30,9 +30,16 @@ public final class SubtitleSourcePolicy {
         // Keep UNKNOWN so OCR remains the automatic fallback.
     }
 
-    public void observeAcceptedSoftsub() {
+    /**
+     * Marks direct text authoritative and reports whether this call changed the
+     * source. The transition is intentionally one-shot so the service can clean
+     * up OCR work exactly once when a provider track appears late.
+     */
+    public boolean observeAcceptedSoftsub() {
         requireStarted();
+        boolean transitioned = source != Source.SOFTSUB;
         source = Source.SOFTSUB;
+        return transitioned;
     }
 
     /** Advances the playback generation without changing the discovered input source. */

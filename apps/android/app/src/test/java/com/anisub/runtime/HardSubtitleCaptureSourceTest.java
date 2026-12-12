@@ -64,6 +64,38 @@ public class HardSubtitleCaptureSourceTest {
         assertTrue(source.indexOf("if (!job.hardsub || !cueId.equals(job.id)) continue;", helper) > helper);
     }
 
+    @Test public void firstSoftsubAuthorityTransitionRetiresAllPendingOcrButNotActiveSpeech() throws Exception {
+        String source = source();
+        assertTrue(source.contains("if (sourcePolicy.observeAcceptedSoftsub()) retirePendingHardsubJobs();"));
+        int helper = source.indexOf("private void retirePendingHardsubJobs()");
+        assertTrue(helper >= 0);
+        int next = source.indexOf("private String matchingHardSpeechIdentity", helper);
+        assertTrue(next > helper);
+        String cleanup = source.substring(helper, next);
+        assertTrue(cleanup.contains("for (Iterator<Job> it = queue.iterator();"));
+        assertTrue(cleanup.contains("for (Iterator<Job> it = pausedQueue.iterator();"));
+        assertTrue(cleanup.contains("if (!job.hardsub) continue;"));
+        assertTrue(cleanup.contains("if (held != null) releasePrerollGate(held);"));
+        assertTrue("the cleanup must only operate on pending queues",
+                !cleanup.contains("active = null"));
+    }
+
+    @Test public void speechTraceContainsOnlyLifecycleIdentityAndReason() throws Exception {
+        String source = source();
+        int event = source.indexOf("private void event(String type, Job job, String reason)");
+        assertTrue(event >= 0);
+        int next = source.indexOf("private void error(", event);
+        assertTrue(next > event);
+        String body = source.substring(event, next);
+        int trace = body.indexOf("trace(\"speech event=\"");
+        assertTrue(trace >= 0);
+        int lineEnd = body.indexOf('\n', trace);
+        String traceLine = body.substring(trace, lineEnd < 0 ? body.length() : lineEnd);
+        assertTrue(traceLine.contains("reason="));
+        assertFalse("speech tracing must not include subtitle text", traceLine.contains("job.clean"));
+        assertFalse("speech tracing must not include spoken subtitle text", traceLine.contains("job.spoken"));
+    }
+
     @Test public void lateSoftsubCannotDuplicateAnEvictedHardsubIdentity() throws Exception {
         String source = source();
         assertTrue("The service needs a bounded OCR speech identity ledger",

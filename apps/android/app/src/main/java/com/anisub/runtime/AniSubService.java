@@ -627,7 +627,7 @@ public final class AniSubService extends Service {
                     // Keep duplicate snapshots for reconciliation; CueIntake
                     // still owns transport-id dedupe and visible-snapshot state.
                     if (outcome.decision == SubtitleInputPipeline.Decision.ACCEPT) {
-                        sourcePolicy.observeAcceptedSoftsub();
+                        if (sourcePolicy.observeAcceptedSoftsub()) retirePendingHardsubJobs();
                     }
                     admitted.add(job);
                 }
@@ -1695,22 +1695,54 @@ public final class AniSubService extends Service {
         for (Iterator<Job> it = queue.iterator(); it.hasNext();) {
             Job job = it.next();
             if (!job.hardsub || !cueId.equals(job.id)) continue;
+            boolean held = Objects.equals(syncHoldCueId, job.id);
             it.remove();
             hardSpeechIdentities.remove(job.id);
             forgetTranslation(scheduler, job.id);
             prefetchStartedAt.remove(job.utterance);
+            if (held) releasePrerollGate(job);
             return true;
         }
         for (Iterator<Job> it = pausedQueue.iterator(); it.hasNext();) {
             Job job = it.next();
             if (!job.hardsub || !cueId.equals(job.id)) continue;
+            boolean held = Objects.equals(syncHoldCueId, job.id);
             it.remove();
             hardSpeechIdentities.remove(job.id);
             forgetTranslation(scheduler, job.id);
             prefetchStartedAt.remove(job.utterance);
+            if (held) releasePrerollGate(job);
             return true;
         }
         return false;
+    }
+
+    /**
+     * Direct text is authoritative even when its language differs from OCR.
+     * Retire only queued/paused OCR work; an utterance already audible must be
+     * allowed to finish so switching source cannot clip the current line.
+     */
+    private void retirePendingHardsubJobs() {
+        Job held = null;
+        for (Iterator<Job> it = queue.iterator(); it.hasNext();) {
+            Job job = it.next();
+            if (!job.hardsub) continue;
+            if (held == null && Objects.equals(syncHoldCueId, job.id)) held = job;
+            it.remove();
+            hardSpeechIdentities.remove(job.id);
+            forgetTranslation(scheduler, job.id);
+            prefetchStartedAt.remove(job.utterance);
+        }
+        for (Iterator<Job> it = pausedQueue.iterator(); it.hasNext();) {
+            Job job = it.next();
+            if (!job.hardsub) continue;
+            if (held == null && Objects.equals(syncHoldCueId, job.id)) held = job;
+            it.remove();
+            hardSpeechIdentities.remove(job.id);
+            forgetTranslation(scheduler, job.id);
+            prefetchStartedAt.remove(job.utterance);
+        }
+        if (held != null) releasePrerollGate(held);
     }
 
     /** Matches an already-active or recently-finished OCR line by text and visible media window. */
@@ -1967,9 +1999,10 @@ public final class AniSubService extends Service {
     private void event(String type, Job job, String reason) {
         for (ServicePeerRouter.Recipient<Messenger> recipient : peers.eventRecipients()) {
             try {
+                String callbackId = job.callbackId == null ? job.id : job.callbackId;
+                trace("speech event=" + type + " cue=" + callbackId + " reason=" + reason);
                 String spokenText = recipient.ownerUi && job.spoken != null && !job.spoken.equals(job.clean)
                         ? job.spoken : null;
-                String callbackId = job.callbackId == null ? job.id : job.callbackId;
                 sendTo(recipient, ServiceEventPayload.speech(type, job.session, job.revision, callbackId,
                         job.clean, reason, recipient.ownerUi, spokenText));
             } catch (JSONException ignored) { }

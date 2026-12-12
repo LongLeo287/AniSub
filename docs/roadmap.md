@@ -2359,3 +2359,16 @@ playback passed. Softsub provider handoff, human acoustic review, signed
 release, physical device, and universal exact lip-sync remain NOT VERIFIED. See
 [Phase 228 evidence](evidence/phase228-ocr-candidate-gate.md) and [Phase 228
 task](tasks/ANISUB-PHASE228-2026-12-12.md).
+2026-12-12 Phase 229: made the first accepted direct softsub transition
+retire all queued/paused OCR work, even when OCR text differs by script or
+language from the provider subtitle. Active OCR speech is preserved and a
+pending held OCR cue releases its preroll gate once. Test-first RED/GREEN and
+the independent review found the source transition correct. Full JVM tests (537)
+and lint passed, and one debug APK was installed for a fresh AniBox-first run.
+The run passed direct transport and local model readiness, but the installed
+AniBox consumer did not consume `SYNC_HOLD`, so strict softsub end-to-end voice
+is FAIL for this installed pair; AniSub did not speak late as a workaround.
+Human acoustic output, physical-device latency, signed release, and a consumer
+build that handles every SYNC_HOLD remain NOT VERIFIED. See [Phase 229 evidence]
+(evidence/phase229-softsub-authority.md) and [Phase 229 task]
+(tasks/ANISUB-PHASE229-2026-12-12.md).
