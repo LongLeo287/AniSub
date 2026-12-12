@@ -184,6 +184,13 @@ public class HardSubtitleCaptureSourceTest {
                 source.indexOf("expectedScriptEvidence(latinText)", latin) > latin);
     }
 
+    @Test public void ocrCandidateMustPassBoundedSubtitleShapeBeforeAdmission() throws Exception {
+        String source = ocrSource();
+        assertTrue(source.contains("HardSubtitleCandidatePolicy.accepts"));
+        assertTrue(source.contains("latinText.lineCount"));
+        assertTrue(source.contains("candidate.longestLineUnits"));
+    }
+
     @Test public void recognizedAdmissionRunsInsideFrameCleanupFinally() throws Exception {
         String source = producerSource();
         int callback = source.indexOf("public void onRecognized");

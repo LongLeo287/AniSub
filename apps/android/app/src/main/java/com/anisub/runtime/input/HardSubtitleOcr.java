@@ -108,7 +108,9 @@ public final class HardSubtitleOcr implements AutoCloseable {
                 // available on TV/AOSP images. Only fan out to CJK after it
                 // has completed, otherwise four model loads can fail each
                 // other and make an otherwise valid Latin line disappear.
-                if (!latinText.text.isEmpty() && expectedScriptEvidence(latinText) > 0) {
+                if (!latinText.text.isEmpty() && expectedScriptEvidence(latinText) > 0
+                        && HardSubtitleCandidatePolicy.accepts(latinText.text,
+                        latinText.lineCount, latinText.longestLineUnits)) {
                     try {
                         callback.onRecognized(latinText.text, latinText.confidence);
                         trace("hardsub ocr models=1");
@@ -116,7 +118,7 @@ public final class HardSubtitleOcr implements AutoCloseable {
                     } finally { ownedRequest.cancel(); }
                     return;
                 }
-                if (!latinText.text.isEmpty()) trace("hardsub ocr latin incompatible");
+                if (!latinText.text.isEmpty()) trace("hardsub ocr latin candidate rejected");
                 if (ownedRequest.cancelled()) return;
                 recognizeCjk(image, callback, ownedRequest);
             });
@@ -229,7 +231,8 @@ public final class HardSubtitleOcr implements AutoCloseable {
         Recognition best = new Recognition("", 0f, "");
         for (Recognition candidate : candidates) {
             int evidence = expectedScriptEvidence(candidate);
-            if (evidence == 0) continue;
+            if (evidence == 0 || !HardSubtitleCandidatePolicy.accepts(candidate.text,
+                    candidate.lineCount, candidate.longestLineUnits)) continue;
             int bestEvidence = expectedScriptEvidence(best);
             if (evidence > bestEvidence
                     || (evidence == bestEvidence && candidate.confidence > best.confidence)
@@ -274,12 +277,15 @@ public final class HardSubtitleOcr implements AutoCloseable {
 
     private static Recognition read(Text text, String recognizer) {
         if (text == null) return new Recognition("", 0f, recognizer);
-        List<String> lines = new ArrayList<>();
+        List<String> lines = new ArrayList<>(); int longestLineUnits = 0;
         float total = 0f; int count = 0;
         for (Text.TextBlock block : text.getTextBlocks()) {
             for (Text.Line line : block.getLines()) {
                 String value = line.getText();
-                if (value != null && !value.trim().isEmpty()) lines.add(value);
+                if (value != null && !value.trim().isEmpty()) {
+                    lines.add(value);
+                    longestLineUnits = Math.max(longestLineUnits, value.trim().length());
+                }
                 Float confidence = line.getConfidence();
                 if (confidence != null && !Float.isNaN(confidence)) {
                     total += confidence; count++;
@@ -291,7 +297,8 @@ public final class HardSubtitleOcr implements AutoCloseable {
             if (joined.length() > 0) joined.append('\n');
             joined.append(line);
         }
-        return new Recognition(joined.toString(), count == 0 ? .5f : total / count, recognizer);
+        return new Recognition(joined.toString(), count == 0 ? .5f : total / count,
+                recognizer, lines.size(), longestLineUnits);
     }
 
     /** Debug-only bounded presence signal; never emits pixel values or image data. */
@@ -311,8 +318,15 @@ public final class HardSubtitleOcr implements AutoCloseable {
 
     private static final class Recognition {
         final String text; final float confidence; final String recognizer;
+        final int lineCount, longestLineUnits;
         Recognition(String text, float confidence, String recognizer) {
+            this(text, confidence, recognizer, text == null || text.isEmpty() ? 0 : 1,
+                    text == null ? 0 : text.length());
+        }
+        Recognition(String text, float confidence, String recognizer,
+                    int lineCount, int longestLineUnits) {
             this.text = text; this.confidence = confidence; this.recognizer = recognizer;
+            this.lineCount = lineCount; this.longestLineUnits = longestLineUnits;
         }
     }
 

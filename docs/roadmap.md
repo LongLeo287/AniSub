@@ -2350,3 +2350,12 @@ accepted hardsub lines and completed speech output; duplicate OCR frames were
 rejected. Softsub provider handoff, human acoustic review, signed release,
 physical device, and universal exact timing remain NOT VERIFIED. See [Phase 227
 evidence](evidence/phase227-input-source-selection.md).
+2026-12-12 Phase 228: added a bounded OCR candidate-shape gate after the
+AniBox-first emulator run exposed long scene-text candidates being admitted
+when no subtitle was visible. Empty/no-signal frames now remain empty, while
+normal one- and two-line hardsub candidates still reach speech. Test-first
+RED/GREEN, 535 JVM tests, lint, x86 APK installation, and live AniBox hardsub
+playback passed. Softsub provider handoff, human acoustic review, signed
+release, physical device, and universal exact lip-sync remain NOT VERIFIED. See
+[Phase 228 evidence](evidence/phase228-ocr-candidate-gate.md) and [Phase 228
+task](tasks/ANISUB-PHASE228-2026-12-12.md).
